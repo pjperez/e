@@ -1281,8 +1281,66 @@ async fn refresh_models(
     provider: engine::agent::ProviderItem,
 ) -> Result<engine::agent::ProviderItem, String> {
     let mut provider = provider;
-    provider.absorb(fetch_listing(&provider).await?);
+    let listed = describe(&provider, &mut None).await?;
+    provider.absorb(listed);
     Ok(provider)
+}
+
+/// A provider's listing, with whatever it left unsaid filled in from the
+/// models.dev catalogue. `catalog` is loaded on first need and reused across
+/// providers; `Some(None)` means it was tried and is unavailable.
+async fn describe(
+    provider: &engine::agent::ProviderItem,
+    catalog: &mut Option<Option<serde_json::Value>>,
+) -> Result<Vec<engine::provider::ModelInfo>, String> {
+    let mut listed = fetch_listing(provider).await?;
+    if listed.iter().any(engine::provider::needs_catalog) {
+        if catalog.is_none() {
+            *catalog = Some(models_catalog().await);
+        }
+        if let Some(Some(c)) = catalog {
+            for info in &mut listed {
+                engine::provider::fill_from_catalog(info, c, &provider.base_url);
+            }
+        }
+    }
+    Ok(listed)
+}
+
+/// The models.dev catalogue, trimmed and cached under `~/.e` for a day so a
+/// several-megabyte download doesn't ride on every launch. A failed download
+/// falls back to a stale copy: old levels beat made-up ones.
+async fn models_catalog() -> Option<serde_json::Value> {
+    const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let path = dirs::home_dir()?.join(".e").join("models-dev.json");
+    let cached = || std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    if age.is_some_and(|a| a < FRESH_FOR) {
+        if let Some(v) = cached() {
+            return Some(v);
+        }
+    }
+    let fetched = async {
+        let client = reqwest::Client::builder()
+            .user_agent(engine::identity::agent())
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .ok()?;
+        let resp = client.get(engine::provider::CATALOG_URL).send().await.ok()?.error_for_status().ok()?;
+        let v: serde_json::Value = resp.json().await.ok()?;
+        Some(engine::provider::trim_catalog(&v))
+    }
+    .await;
+    match fetched {
+        Some(v) if v.as_object().is_some_and(|o| !o.is_empty()) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, v.to_string());
+            Some(v)
+        }
+        _ => cached(),
+    }
 }
 
 /// One provider's `/models`, parsed. Never empty on success: absorbing nothing
@@ -1324,8 +1382,9 @@ async fn fetch_listing(provider: &engine::agent::ProviderItem) -> Result<Vec<eng
 async fn refresh_capabilities(handle: tauri::AppHandle) {
     let providers: Vec<_> = handle.state::<AppState>().config().providers.into_iter().filter(|p| p.is_usable()).collect();
     let mut changed = false;
+    let mut catalog = None;
     for p in providers {
-        let Ok(listed) = fetch_listing(&p).await else { continue };
+        let Ok(listed) = describe(&p, &mut catalog).await else { continue };
         let state = handle.state::<AppState>();
         let Ok(mut cfg) = state.config.lock() else { return };
         // Looked up again under the lock: Settings may have been saved meanwhile.

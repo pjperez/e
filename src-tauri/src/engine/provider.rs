@@ -682,6 +682,22 @@ fn window_of(m: &Value) -> Option<u64> {
 }
 
 fn reasoning_of(m: &Value) -> (Option<bool>, Vec<String>) {
+    // models.dev's `reasoning_options` enumerates the controls a model takes
+    // (`{"type": "effort", "values": [...]}`, `{"type": "toggle"}`). It is the
+    // authority when present: a model that only toggles thinking on and off
+    // takes no level, however loudly `"reasoning": true` says it reasons.
+    let mut options = Vec::new();
+    collect(m, &["reasoning_options"], SEARCH_DEPTH, &mut options);
+    if let Some(list) = options.iter().find_map(|v| v.as_array()) {
+        let mut efforts = Vec::new();
+        for o in list.iter().filter(|o| o.get("type").and_then(|t| t.as_str()) == Some("effort")) {
+            for e in o.get("values").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|e| e.as_str()) {
+                push_effort(&mut efforts, e);
+            }
+        }
+        return (Some(!efforts.is_empty()), efforts);
+    }
+
     let mut efforts: Vec<String> = Vec::new();
     let mut yes = false;
     let mut no = false;
@@ -766,6 +782,99 @@ fn push_effort(out: &mut Vec<String>, raw: &str) {
     }
     if !out.iter().any(|x| *x == e) {
         out.push(e);
+    }
+}
+
+// ---------- models.dev, for providers whose own listing says nothing ----------
+
+/// A public, community-maintained description of what each provider's models
+/// take. Plenty of providers (Z.ai among them) list bare ids from `/models` and
+/// document their reasoning levels only on a web page; this is where those
+/// levels are written down in a form we can read.
+pub const CATALOG_URL: &str = "https://models.dev/api.json";
+
+/// Whether a listing entry leaves something the catalogue could fill in.
+pub fn needs_catalog(info: &ModelInfo) -> bool {
+    info.context_window.is_none() || info.reasoning.is_none() || (info.reasoning == Some(true) && info.reasoning_efforts.is_empty())
+}
+
+/// Cut the catalogue down to what is read from it: each provider's endpoint,
+/// and per model its reasoning controls and window. The full file is several
+/// megabytes, nearly all of it prices and descriptions.
+pub fn trim_catalog(v: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for (pid, p) in v.as_object().into_iter().flatten() {
+        let mut models = serde_json::Map::new();
+        for (mid, m) in p.get("models").and_then(|m| m.as_object()).into_iter().flatten() {
+            let mut e = serde_json::Map::new();
+            for k in ["reasoning", "reasoning_options"] {
+                if let Some(x) = m.get(k) {
+                    e.insert(k.into(), x.clone());
+                }
+            }
+            if let Some(c) = m.get("limit").and_then(|l| l.get("context")) {
+                e.insert("context_window".into(), c.clone());
+            }
+            // A model can be served from an endpoint other than its provider's.
+            if let Some(api) = m.get("provider").and_then(|p| p.get("api")) {
+                e.insert("api".into(), api.clone());
+            }
+            models.insert(mid.clone(), Value::Object(e));
+        }
+        out.insert(pid.clone(), serde_json::json!({ "api": p.get("api").cloned().unwrap_or(Value::Null), "models": models }));
+    }
+    Value::Object(out)
+}
+
+/// Fill in what a provider's own listing left unsaid, from the catalogue entry
+/// for the same endpoint and model. Failing an exact endpoint, entries on the
+/// same host are used when they all agree — a vendor's plans (Z.ai's coding
+/// plan beside its standard API) serve the same models, but the catalogue only
+/// files most of them under one. Another host's entry for the same id is never
+/// used: a model can take different levels elsewhere. What the provider did
+/// say always wins.
+pub fn fill_from_catalog(info: &mut ModelInfo, catalog: &Value, base_url: &str) {
+    let norm = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+    let host = |u: &str| u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or("").to_string();
+    let base = norm(base_url);
+    let Some(providers) = catalog.as_object() else { return };
+    let entries: Vec<(String, &Value)> = providers
+        .values()
+        .filter_map(|p| {
+            let m = p.get("models")?.get(&info.id)?;
+            let api = m.get("api").or_else(|| p.get("api")).and_then(|a| a.as_str())?;
+            Some((norm(api), m))
+        })
+        .collect();
+    let parse = |m: &Value| {
+        let mut entry = m.clone();
+        entry["id"] = Value::String(info.id.clone());
+        model_info(&entry)
+    };
+    let known = match entries.iter().find(|(api, _)| *api == base) {
+        Some((_, m)) => parse(m),
+        None => {
+            let same_host: Vec<ModelInfo> =
+                entries.iter().filter(|(api, _)| host(api) == host(&base)).filter_map(|(_, m)| parse(m)).collect();
+            match same_host.split_first() {
+                Some((first, rest))
+                    if rest.iter().all(|o| o.reasoning == first.reasoning && o.reasoning_efforts == first.reasoning_efforts) =>
+                {
+                    Some(first.clone())
+                }
+                _ => None,
+            }
+        }
+    };
+    let Some(known) = known else { return };
+    if info.reasoning.is_none() {
+        info.reasoning = known.reasoning;
+        info.reasoning_efforts = known.reasoning_efforts;
+    } else if info.reasoning == Some(true) && info.reasoning_efforts.is_empty() && known.reasoning == Some(true) {
+        info.reasoning_efforts = known.reasoning_efforts;
+    }
+    if info.context_window.is_none() {
+        info.context_window = known.context_window;
     }
 }
 
@@ -910,6 +1019,47 @@ mod tests {
         assert_eq!(got[1].reasoning_efforts, vec!["low", "medium", "xhigh"], "a default is not an extra level");
         assert_eq!(got[2].reasoning, Some(false), "a block that says unsupported is a no, not a yes");
         assert!(got[2].reasoning_efforts.is_empty());
+    }
+
+    #[test]
+    fn a_silent_listing_is_filled_in_from_the_catalogue_entry_for_the_same_endpoint() {
+        let full = json!({
+            "zai-coding-plan": { "api": "https://api.z.ai/api/coding/paas/v4", "models": {
+                "glm-5.4": { "name": "GLM-5.4", "reasoning": true, "cost": { "input": 1 },
+                    "reasoning_options": [{ "type": "effort", "values": ["low", "high", "max"] }],
+                    "limit": { "context": 1_000_000, "output": 131_072 } },
+                "glm-5.1": { "reasoning": true, "reasoning_options": [{ "type": "toggle" }], "limit": { "context": 202_752 } },
+            } },
+            "zai": { "api": "https://api.z.ai/api/paas/v4", "models": {
+                "glm-5.2": { "reasoning": true, "reasoning_options": [{ "type": "toggle" }, { "type": "effort", "values": ["high", "max"] }] },
+            } },
+            "elsewhere": { "api": "https://other.test/v1", "models": {
+                "glm-5.4": { "reasoning": true, "reasoning_options": [{ "type": "effort", "values": ["minimal"] }] },
+            } },
+        });
+        let cat = trim_catalog(&full);
+        assert!(cat["zai-coding-plan"]["models"]["glm-5.4"].get("cost").is_none(), "only what is read is kept");
+
+        let listed = parse_models(&json!({ "data": [{ "id": "glm-5.4" }, { "id": "glm-5.1" }, { "id": "unknown" }, { "id": "glm-5.2" }] }));
+        let mut got = listed.clone();
+        for m in &mut got {
+            assert!(needs_catalog(m));
+            fill_from_catalog(m, &cat, "https://api.z.ai/api/coding/paas/v4/");
+        }
+        assert_eq!(got[0].reasoning, Some(true));
+        assert_eq!(got[0].reasoning_efforts, vec!["low", "high", "max"], "the levels the provider documents");
+        assert_eq!(got[0].context_window, Some(1_000_000));
+        assert_eq!(got[1].reasoning, Some(false), "a thinking toggle is not a reasoning level");
+        assert_eq!(got[2], listed[2], "a model the catalogue doesn't know stays as listed");
+        assert_eq!(got[3].reasoning_efforts, vec!["high", "max"], "the same vendor's other endpoint fills the gap");
+
+        let mut stranger = listed[0].clone();
+        fill_from_catalog(&mut stranger, &cat, "https://not-listed.test/v1");
+        assert_eq!(stranger, listed[0], "another endpoint's entry for the same id is not evidence");
+
+        let mut spoke = ModelInfo { id: "glm-5.4".into(), reasoning: Some(true), reasoning_efforts: vec!["high".into()], ..Default::default() };
+        fill_from_catalog(&mut spoke, &cat, "https://api.z.ai/api/coding/paas/v4");
+        assert_eq!(spoke.reasoning_efforts, vec!["high"], "what the provider itself said wins");
     }
 
     #[test]
