@@ -280,6 +280,18 @@ export async function pathIsDir(path: string): Promise<boolean> {
   return invoke<boolean>("path_is_dir", { path }).catch(() => false);
 }
 
+export async function defaultProjectsDir(): Promise<string> {
+  if (!inTauri) return "";
+  return invoke<string>("default_projects_dir").catch(() => "");
+}
+
+/// Creates `<parent>\<name>` and resolves to its path; rejects with a
+/// user-readable message when the name or location is unusable.
+export async function createProjectFolder(parent: string, name: string): Promise<string> {
+  if (!inTauri) return `${parent}\\${name}`;
+  return invoke<string>("create_project_folder", { parent, name });
+}
+
 export type SessionMetaItem = {
   id: string;
   name: string;

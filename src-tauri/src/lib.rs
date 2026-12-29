@@ -338,6 +338,16 @@ fn path_is_dir(path: String) -> bool {
 }
 
 #[tauri::command]
+fn default_projects_dir() -> String {
+    engine::sessions::default_projects_dir()
+}
+
+#[tauri::command(async)]
+fn create_project_folder(parent: String, name: String) -> Result<String, String> {
+    engine::sessions::create_project_folder(&parent, &name)
+}
+
+#[tauri::command]
 fn switch_project(state: tauri::State<AppState>, id: String) -> Result<bool, String> {
     let mut st = state.store.lock().map_err(|_| "lock")?;
     Ok(st.project_switch(&id))
@@ -1741,6 +1751,8 @@ pub fn run() {
             rename_project,
             set_project_workspace,
             path_is_dir,
+            default_projects_dir,
+            create_project_folder,
             approval_resolve,
             project_remove,
             workspace_snapshot,
