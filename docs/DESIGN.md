@@ -60,9 +60,9 @@ composer, banners. It grows with the window rather than pinning to a fixed
 width, which left wide displays mostly empty, but stays capped so a line never
 runs long enough for the eye to lose its place on the return sweep.
 
-`--measure` is narrower and applies to running prose only. The wider column
-exists for code blocks, tool cards and tables, which earn the pixels; a
-paragraph does not, so it stops earlier.
+`--measure` caps user messages at `50rem`. Assistant prose uses the larger of
+`--measure` and 88% of the turn's inner width, so it can fill narrow turns and
+grow on wider ones. Code blocks, tool cards and tables can use the full turn.
 
 Corners are a single `--radius: 14px`.
 

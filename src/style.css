@@ -23,10 +23,6 @@
      its place coming back. Below the floor the cap simply stops binding and
      the column fills whatever room is left. */
   --content-width: clamp(48rem, 64vw, 72rem);
-  /* Measure for running text. The column above is sized for code blocks, tool
-     cards and tables, which earn every pixel; prose does not, so a paragraph
-     stops here (~95 mono characters) rather than running the full 1152px and
-     making the eye hunt for the start of the next line. */
   --measure: 50rem;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
     "Helvetica Neue", Arial, sans-serif;
@@ -152,10 +148,9 @@ main#conversation::-webkit-scrollbar-thumb:hover { background: #2a303c; }
 /* The turn already carries the column. A second, narrower cap here used to
    strand the reply in the left half of its own column. */
 .body.assistant { max-width: 100%; }
-/* Prose stops at the measure; code blocks, tool cards and tables are left to
-   use the whole column, which is the reason it got wider. */
+/* Let prose grow with wide turns without stretching it as far as tool cards. */
 .body.assistant .text > :is(p, ul, ol, blockquote, h1, h2, h3, h4, hr) {
-  max-width: var(--measure);
+  max-width: max(var(--measure), 88%);
 }
 .body.user {
   max-width: var(--measure);
