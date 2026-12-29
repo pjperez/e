@@ -1281,10 +1281,18 @@ async fn refresh_models(
     provider: engine::agent::ProviderItem,
 ) -> Result<engine::agent::ProviderItem, String> {
     let mut provider = provider;
+    provider.absorb(fetch_listing(&provider).await?);
+    Ok(provider)
+}
+
+/// One provider's `/models`, parsed. Never empty on success: absorbing nothing
+/// would blank a working shelf on a malformed reply.
+async fn fetch_listing(provider: &engine::agent::ProviderItem) -> Result<Vec<engine::provider::ModelInfo>, String> {
     // Identified like any other call: same user agent, an install-stable id in
     // the session header, since a listing belongs to no conversation.
     let client = reqwest::Client::builder()
         .user_agent(engine::identity::agent())
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("could not build http client: {e}"))?;
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
@@ -1303,11 +1311,34 @@ async fn refresh_models(
     let v: serde_json::Value = resp.json().await.map_err(|e| format!("bad json: {e}"))?;
     let listed = engine::provider::parse_models(&v);
     if listed.is_empty() {
-        // Absorbing nothing would blank a working shelf on a malformed reply.
         return Err("the provider listed no models".into());
     }
-    provider.absorb(listed);
-    Ok(provider)
+    Ok(listed)
+}
+
+/// Re-read every enabled provider's listing in the background so the picker
+/// offers the reasoning levels each model actually announces, rather than
+/// whatever was captured the last time someone pressed Refresh in Settings.
+/// Only capabilities are updated — the shelf itself is left to the user — and
+/// a provider that fails to answer simply keeps what it had.
+async fn refresh_capabilities(handle: tauri::AppHandle) {
+    let providers: Vec<_> = handle.state::<AppState>().config().providers.into_iter().filter(|p| p.is_usable()).collect();
+    let mut changed = false;
+    for p in providers {
+        let Ok(listed) = fetch_listing(&p).await else { continue };
+        let state = handle.state::<AppState>();
+        let Ok(mut cfg) = state.config.lock() else { return };
+        // Looked up again under the lock: Settings may have been saved meanwhile.
+        if let Some(live) = cfg.providers.iter_mut().find(|x| x.id == p.id) {
+            if live.absorb_capabilities(listed) {
+                cfg.save();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = handle.emit("e:models_changed", ());
+    }
 }
 
 #[tauri::command]
@@ -1706,6 +1737,8 @@ pub fn run() {
                     engine::mcp::load(state.tools.clone(), ws.filter(|w| !w.is_empty()));
                 });
             }
+            // Reasoning levels follow what each provider announces today.
+            tauri::async_runtime::spawn(refresh_capabilities(app.handle().clone()));
             Ok(())
         })
         .manage(state)

@@ -704,10 +704,14 @@ fn reasoning_of(m: &Value) -> (Option<bool>, Vec<String>) {
                 }
                 yes = true;
             }
-            // A described block (`"reasoning": {"effort": [...]}`) is itself
-            // the provider saying the model reasons.
+            // A described block (`"reasoning": {"effort": [...]}`) is the
+            // provider saying the model reasons — unless the block itself says
+            // otherwise (`{"supported": false}`), which is a definite no.
             Value::Object(o) => {
-                yes = true;
+                match ["supported", "enabled"].iter().find_map(|k| o.get(*k).and_then(|v| v.as_bool())) {
+                    Some(false) => no = true,
+                    _ => yes = true,
+                }
                 for e in o.values().filter_map(|v| v.as_array()).flatten().filter_map(|e| e.as_str()) {
                     push_effort(&mut efforts, e);
                 }
@@ -889,6 +893,23 @@ mod tests {
         let got = one(json!({ "data": [{ "id": "plain", "supports_reasoning": false }] }));
         assert_eq!(got.reasoning, Some(false));
         assert!(got.reasoning_efforts.is_empty(), "a model that doesn't reason offers no levels");
+    }
+
+    #[test]
+    fn a_capability_block_names_its_levels_or_says_no() {
+        let v = json!({ "data": [
+            { "id": "glm", "capabilities": { "reasoning": { "supported": true, "effort": ["low", "high", "max"] } } },
+            { "id": "haiku", "capabilities": { "reasoning": {
+                "supported": true, "default": { "type": "effort", "value": "medium" }, "effort": ["low", "medium", "xhigh"],
+            } } },
+            { "id": "embed", "capabilities": { "reasoning": { "supported": false } } },
+        ] });
+        let got = parse_models(&v);
+        assert_eq!(got[0].reasoning, Some(true));
+        assert_eq!(got[0].reasoning_efforts, vec!["low", "high", "max"], "exactly the levels announced, nothing invented");
+        assert_eq!(got[1].reasoning_efforts, vec!["low", "medium", "xhigh"], "a default is not an extra level");
+        assert_eq!(got[2].reasoning, Some(false), "a block that says unsupported is a no, not a yes");
+        assert!(got[2].reasoning_efforts.is_empty());
     }
 
     #[test]

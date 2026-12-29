@@ -92,6 +92,21 @@ impl ModelMeta {
     pub fn reasons(&self) -> bool {
         self.reasoning != Some(false)
     }
+
+    /// Replace what the provider advertises with a fresh listing entry,
+    /// keeping the user's own window and level wherever they are still valid.
+    fn advertise(&mut self, info: crate::engine::provider::ModelInfo) {
+        self.advertised_window = info.context_window;
+        self.reasoning = info.reasoning;
+        self.reasoning_efforts = info.reasoning_efforts;
+        // A level the model can no longer take must not keep being sent:
+        // either it stopped reasoning, or it now names its levels and the
+        // chosen one isn't among them.
+        let offered = |e: &String| self.reasoning_efforts.is_empty() || self.reasoning_efforts.contains(e);
+        if !self.reasons() || !self.reasoning_effort.as_ref().map_or(true, offered) {
+            self.reasoning_effort = None;
+        }
+    }
 }
 
 /// A saved provider configuration. Every enabled provider contributes its
@@ -165,16 +180,28 @@ impl ProviderItem {
         // A stale opt-out would silently hide a model the provider re-added.
         self.disabled_models.retain(|d| listed.iter().any(|m| m.id == *d));
         for info in listed {
-            let meta = self.model_meta.entry(info.id).or_default();
-            meta.advertised_window = info.context_window;
-            meta.reasoning = info.reasoning;
-            meta.reasoning_efforts = info.reasoning_efforts;
-            // A level the model can no longer take must not keep being sent.
-            if !meta.reasons() {
-                meta.reasoning_effort = None;
-            }
+            self.model_meta.entry(info.id.clone()).or_default().advertise(info);
         }
         self.prune_meta();
+    }
+
+    /// Bring what the provider advertises about the models already on this
+    /// shelf up to date, without adding, removing or hiding any. Used for the
+    /// unattended refresh at startup: the shelf is the user's to change from
+    /// Settings, but a stale capability (the wrong reasoning levels) is just
+    /// wrong. Returns whether anything changed.
+    pub fn absorb_capabilities(&mut self, listed: Vec<crate::engine::provider::ModelInfo>) -> bool {
+        let mut changed = false;
+        for info in listed {
+            if !self.models.iter().any(|m| *m == info.id) {
+                continue;
+            }
+            let meta = self.model_meta.entry(info.id.clone()).or_default();
+            let before = meta.clone();
+            meta.advertise(info);
+            changed |= *meta != before;
+        }
+        changed
     }
 
     /// Forget models the provider no longer lists, so the config file doesn't
@@ -1190,6 +1217,26 @@ mod tests {
         );
         p.absorb(vec![ModelInfo { id: "m1".into(), reasoning: Some(false), ..Default::default() }]);
         assert_eq!(p.model_meta["m1"].reasoning_effort, None, "a level the model no longer takes must stop being sent");
+    }
+
+    #[test]
+    fn a_capability_refresh_corrects_levels_without_touching_the_shelf() {
+        use crate::engine::provider::ModelInfo;
+        let mut p = provider("a", &["m1", "m2"]);
+        p.disabled_models = vec!["m2".into()];
+        // Chosen from the old made-up set; the provider never offered it.
+        p.model_meta.insert("m1".into(), ModelMeta { reasoning_effort: Some("medium".into()), ..Default::default() });
+        let changed = p.absorb_capabilities(vec![
+            ModelInfo { id: "m1".into(), reasoning: Some(true), reasoning_efforts: vec!["low".into(), "high".into(), "max".into()], ..Default::default() },
+            ModelInfo { id: "new".into(), reasoning: Some(true), ..Default::default() },
+        ]);
+        assert!(changed);
+        assert_eq!(p.model_meta["m1"].reasoning_efforts, vec!["low", "high", "max"], "the levels are the ones announced");
+        assert_eq!(p.model_meta["m1"].reasoning_effort, None, "a level the model doesn't offer is not sent");
+        assert_eq!(p.models, vec!["m1", "m2"], "an unattended refresh never adds or drops models");
+        assert_eq!(p.disabled_models, vec!["m2"], "nor un-hides one");
+        assert!(!p.model_meta.contains_key("new"));
+        assert!(!p.absorb_capabilities(vec![ModelInfo { id: "m1".into(), reasoning: Some(true), reasoning_efforts: vec!["low".into(), "high".into(), "max".into()], ..Default::default() }]), "nothing new, nothing to save");
     }
 
     #[test]

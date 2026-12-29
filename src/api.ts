@@ -426,6 +426,18 @@ export function onSessionsChanged(cb: () => void): Unlisten {
   return () => un();
 }
 
+/// The backend re-read a provider's listing and what it advertises about its
+/// models (reasoning levels, windows) changed.
+export function onModelsChanged(cb: () => void): Unlisten {
+  if (!inTauri) return () => undefined;
+  let un: Unlisten = () => undefined;
+  void (async () => {
+    const evt = await import("@tauri-apps/api/event");
+    un = await evt.listen("e:models_changed", () => cb());
+  })();
+  return () => un();
+}
+
 export function onWorktreeStatus(cb: (status: WorktreeStatus) => void): Unlisten {
   if (!inTauri) return () => undefined;
   let un: Unlisten = () => undefined;
