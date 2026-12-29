@@ -2926,25 +2926,81 @@ pm.className = "overlay";
 pm.innerHTML = `
   <div class="modal">
     <h3>New project</h3>
-    <p class="note">Pick a local folder &mdash; its name becomes the project name.</p>
+    <div class="field"><label class="lbl">Name</label><input id="pm-name" spellcheck="false" placeholder="my-project"/></div>
+    <div class="field">
+      <label class="lbl">Location</label>
+      <div class="rm-folder"><code id="pm-parent"></code><button id="pm-pick-parent" type="button">Choose&hellip;</button></div>
+      <p class="note" id="pm-target"></p>
+      <p class="note rm-warn" id="pm-err" hidden></p>
+    </div>
     <div class="modal-actions">
       <button id="pm-cancel">Cancel</button>
-      <button id="pm-go" class="primary">Choose folder&hellip;</button>
+      <button id="pm-open" title="Use a folder that already exists">Open existing folder&hellip;</button>
+      <button id="pm-go" class="primary">Create</button>
     </div>
   </div>`;
 document.body.appendChild(pm);
-pm.querySelector("#pm-cancel")!.addEventListener("click", () => pm.classList.remove("open"));
-pm.addEventListener("click", (e) => { if (e.target === pm) pm.classList.remove("open"); });
-pm.querySelector("#pm-go")!.addEventListener("click", async () => {
-  const dir = await pickFolder();
-  if (!dir) return;
+const pmName = pm.querySelector("#pm-name") as HTMLInputElement;
+const pmParent = pm.querySelector("#pm-parent") as HTMLElement;
+const pmTarget = pm.querySelector("#pm-target") as HTMLElement;
+const pmErr = pm.querySelector("#pm-err") as HTMLElement;
+let pmParentDir = "";
+
+function pmShowErr(msg: string): void {
+  pmErr.textContent = msg;
+  pmErr.hidden = !msg;
+}
+function pmRender(): void {
+  pmParent.textContent = pmParentDir || "(not set)";
+  const n = pmName.value.trim();
+  pmTarget.textContent = n && pmParentDir ? `Creates ${pmParentDir.replace(/[\\/]+$/, "")}\\${n}` : "";
+}
+async function startProject(dir: string): Promise<void> {
   await api.newProject("", dir);
   const meta = await api.newSession("Chat 1", dir, currentModel, currentProviderId);
   pm.classList.remove("open");
   await refreshSessions();
   if (meta.id) await loadSession(meta.id);
+}
+
+pmName.addEventListener("input", () => { pmShowErr(""); pmRender(); });
+pmName.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") (pm.querySelector("#pm-go") as HTMLButtonElement).click();
 });
-function openProjModal(): void { pm.classList.add("open"); }
+pm.querySelector("#pm-pick-parent")!.addEventListener("click", async () => {
+  const dir = await pickFolder();
+  if (!dir) return;
+  pmParentDir = dir;
+  localStorage.setItem("e:projParent", dir);
+  pmShowErr("");
+  pmRender();
+});
+pm.querySelector("#pm-cancel")!.addEventListener("click", () => pm.classList.remove("open"));
+pm.addEventListener("click", (e) => { if (e.target === pm) pm.classList.remove("open"); });
+pm.querySelector("#pm-open")!.addEventListener("click", async () => {
+  const dir = await pickFolder();
+  if (dir) await startProject(dir);
+});
+pm.querySelector("#pm-go")!.addEventListener("click", async () => {
+  let dir: string;
+  try {
+    dir = await api.createProjectFolder(pmParentDir, pmName.value);
+  } catch (e) {
+    pmShowErr(String(e));
+    return;
+  }
+  await startProject(dir);
+});
+function openProjModal(): void {
+  pmName.value = "";
+  pmShowErr("");
+  pm.classList.add("open");
+  pmName.focus();
+  void (async () => {
+    pmParentDir = localStorage.getItem("e:projParent") || (await api.defaultProjectsDir());
+    pmRender();
+  })();
+}
 
 const rm = document.createElement("div");
 rm.className = "overlay";

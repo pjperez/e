@@ -109,6 +109,59 @@ pub fn scratch_workspace() -> String {
     dir.to_string_lossy().to_string()
 }
 
+/// Where "New project" offers to create a fresh folder when the user has no
+/// existing one to pick.
+pub fn default_projects_dir() -> String {
+    dirs::home_dir().unwrap_or_default().join("Projects").to_string_lossy().to_string()
+}
+
+/// Create `<parent>\<name>` for a brand-new project and return its path.
+///
+/// The name has to be a single, valid Windows folder name: separators would
+/// silently nest folders and reserved names fail in confusing ways later. An
+/// existing empty folder is reused; a non-empty one is refused so a new project
+/// never quietly adopts someone else's files.
+pub fn create_project_folder(parent: &str, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a project name.".into());
+    }
+    if name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()) {
+        return Err("A project name can't contain < > : \" / \\ | ? *".into());
+    }
+    if name.ends_with('.') || name == "." || name == ".." {
+        return Err("A project name can't end with a dot.".into());
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return Err(format!("\"{name}\" is reserved by Windows; pick another name."));
+    }
+    let parent = parent.trim();
+    if parent.is_empty() || !std::path::Path::new(parent).is_absolute() {
+        return Err("Choose where to create the project folder.".into());
+    }
+    let dir = std::path::Path::new(parent).join(name);
+    if dir.exists() {
+        if !dir.is_dir() {
+            return Err(format!("{} already exists and is not a folder.", dir.display()));
+        }
+        let empty = std::fs::read_dir(&dir).map(|mut r| r.next().is_none()).unwrap_or(false);
+        if !empty {
+            return Err(format!(
+                "{} already exists and isn't empty. Use \"Open existing folder\" to use it as a project.",
+                dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    }
+    Ok(dir.to_string_lossy().to_string())
+}
+
 pub fn is_scratch(ws: &str) -> bool {
     let s = scratch_workspace();
     !ws.trim().is_empty() && std::path::Path::new(ws.trim()) == std::path::Path::new(&s)
@@ -751,6 +804,25 @@ mod tests {
         st.migrate();
         assert_eq!(st.projects[0].name, DEFAULT_PROJECT);
         assert_eq!(st.projects[0].workspace, scratch_workspace());
+    }
+
+    #[test]
+    fn create_project_folder_makes_a_new_folder_and_refuses_bad_or_occupied_ones() {
+        let parent = std::env::temp_dir().join(format!("e-newproj-{}", now_ms()));
+        let p = parent.to_string_lossy().to_string();
+
+        let made = create_project_folder(&p, " fresh ").unwrap();
+        assert!(std::path::Path::new(&made).is_dir());
+        assert_eq!(basename_of(&made), "fresh");
+        assert!(create_project_folder(&p, "fresh").is_ok(), "an empty folder is reused");
+
+        std::fs::write(parent.join("fresh").join("a.txt"), "x").unwrap();
+        assert!(create_project_folder(&p, "fresh").is_err(), "non-empty folder is refused");
+        for bad in ["", "a/b", "a\\b", "x:y", "con", "COM1.txt", "dot."] {
+            assert!(create_project_folder(&p, bad).is_err(), "{bad:?} should be rejected");
+        }
+        assert!(create_project_folder("relative", "x").is_err());
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     /// Chats orphaned by deleting a project fall back to the scratch bucket, so
