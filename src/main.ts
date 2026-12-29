@@ -3547,6 +3547,14 @@ function confirmModal(msg: string, title = "Confirm", yesLabel = "Yes", noLabel 
 /// the sidebar — and the confirmation it shows on Close — tell the truth.
 api.onSessionsChanged(() => void refreshSessions());
 
+// Levels and windows were re-read from the providers at startup; show them,
+// including in the picker if it is already open.
+api.onModelsChanged(() => {
+  void syncModelState().then(() => {
+    if (!pickerMenu.hidden) renderPicker();
+  });
+});
+
 api.onWorktreeStatus((status) => {
   const s = ui(status.sid);
   s.worktree = status.phase === "ready"
