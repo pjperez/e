@@ -1,6 +1,11 @@
 pub mod engine;
+mod connections;
+mod review;
 
-use engine::agent::{Agent, Config};
+use engine::agent::{Agent, Config, KeyAction};
+use engine::dispatch::Run;
+use engine::integrations::{Access, Host};
+use engine::route::{Kind, Route, Wire};
 use engine::approval;
 use engine::plugins;
 use engine::skills::SkillStore;
@@ -8,7 +13,7 @@ use engine::tools::ToolRegistry;
 use engine::{Emitter, Part, RunSummary, ToolCall, COMPACTION_MARKER, KEEP_RECENT, MIN_COMPACT_GAIN};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter as _, Manager as _};
 
@@ -20,6 +25,9 @@ use tauri::{Emitter as _, Manager as _};
 /// whichever chat happened to be running.
 struct AppState {
     config: Mutex<Config>,
+    config_revision: AtomicU64,
+    host: Arc<Host>,
+    external_code: AtomicBool,
     /// Shared by every run, so MCP + plugin tools registered once apply to all.
     tools: Arc<ToolRegistry>,
     store: Mutex<engine::sessions::SessionStore>,
@@ -38,15 +46,50 @@ struct AppState {
     /// close button must behave normally: preventing close while nothing can
     /// draw the confirmation would leave the app impossible to quit.
     ui_ready: AtomicBool,
-    /// A confirmation prompt is on screen. A second close attempt while it is
-    /// up means the user really wants out, so it is allowed through — the
-    /// escape hatch if the webview stops responding.
+    /// Repeated close events must not consent to interrupting a running chat.
     close_pending: AtomicBool,
+}
+
+struct Prepared {
+    config: Config,
+    access: Access,
+    project: engine::agent::ProjectContext,
+    history: Vec<engine::Msg>,
+    writer: engine::sessions::HistoryWriter,
 }
 
 impl AppState {
     fn config(&self) -> Config {
         self.config.lock().map(|c| c.clone()).unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn prepare(&self, sid: &str, expected: Option<&connections::Destination>) -> Result<Prepared, String> {
+        let mut store = self.store.lock().map_err(|_| "Cannot access sessions.")?;
+        let meta = store.session(sid).ok_or("Chat not found.")?;
+        let (history, writer) = store.history_writer(sid)?;
+        let (_, root) = connections::scope(&store, &meta);
+        // Keep the workspace and settings stable until the host is watching
+        // this exact route. No lock is held while the agent runs.
+        let settings = self.config.lock().map_err(|_| "Cannot open settings.")?;
+        let mut config = settings.clone();
+        config.protected = self.host.protected;
+        let route = match expected {
+            Some(target) if meta.route.is_none() && meta.model.is_empty() && history.is_empty() => {
+                Route::resolve(&config, &target.model, &target.provider)?
+            }
+            _ => connections::route(&config, &meta, history.is_empty())?,
+        };
+        if let Some(target) = expected {
+            target.check(&route)?;
+        }
+        route.apply(&mut config)?;
+        config.workspace = store.resolved_workspace(sid);
+        let access = Access::new(self.host.clone(), route, &meta.project, &root, &config.disabled_plugins)?;
+        drop(settings);
+        if meta.route.as_ref() != Some(&access.route) {
+            store.set_route(sid, access.route.clone())?;
+        }
+        Ok(Prepared { config, access, project:store.project_context(sid), history, writer })
     }
 
     /// The lock covering one task's worktree creation. A poisoned gate is
@@ -136,20 +179,35 @@ impl AppState {
 struct AppEmitter {
     handle: tauri::AppHandle,
     session: String,
+    run: Option<(String, Arc<std::sync::atomic::AtomicU64>)>,
+}
+
+impl AppEmitter {
+    fn for_run(handle: tauri::AppHandle, run: &Run) -> Self {
+        Self { handle, session:run.ctx.session.clone(), run:Some((run.id.clone(), run.sequence.clone())) }
+    }
+
+    fn send(&self, event: &str, mut data: serde_json::Value) {
+        if let Some((id, sequence)) = &self.run {
+            data["runId"] = serde_json::json!(id);
+            data["sequence"] = serde_json::json!(sequence.fetch_add(1, Ordering::Relaxed));
+        }
+        let _ = self.handle.emit_to("main", event, data);
+    }
 }
 
 impl Emitter for AppEmitter {
     fn token(&self, s: &str) {
-        let _ = self.handle.emit("e:token", serde_json::json!({ "sid": self.session, "text": s }));
+        self.send("e:token", serde_json::json!({ "sid": self.session, "text": s }));
     }
     fn reasoning(&self, s: &str) {
-        let _ = self.handle.emit("e:reasoning", serde_json::json!({ "sid": self.session, "text": s }));
+        self.send("e:reasoning", serde_json::json!({ "sid": self.session, "text": s }));
     }
     fn activity(&self, phase: &str, tool: Option<&str>, step: usize) {
-        let _ = self.handle.emit("e:activity", serde_json::json!({ "sid": self.session, "phase": phase, "tool": tool, "step": step }));
+        self.send("e:activity", serde_json::json!({ "sid": self.session, "phase": phase, "tool": tool, "step": step }));
     }
     fn retry(&self, n: &engine::provider::RetryNotice) {
-        let _ = self.handle.emit(
+        self.send(
             "e:retry",
             serde_json::json!({
                 "sid": self.session,
@@ -162,13 +220,13 @@ impl Emitter for AppEmitter {
         );
     }
     fn tool_call(&self, tc: &ToolCall) {
-        let _ = self.handle.emit("e:tool_call", serde_json::json!({ "sid": self.session, "id": tc.id, "name": tc.name, "arguments": tc.arguments.to_string() }));
+        self.send("e:tool_call", serde_json::json!({ "sid": self.session, "id": tc.id, "name": tc.name, "arguments": tc.arguments.to_string() }));
     }
     fn tool_result(&self, id: &str, name: &str, ok: bool, output: &str) {
-        let _ = self.handle.emit("e:tool_result", serde_json::json!({ "sid": self.session, "id": id, "name": name, "success": ok, "output": output }));
+        self.send("e:tool_result", serde_json::json!({ "sid": self.session, "id": id, "name": name, "success": ok, "output": output }));
     }
     fn summary(&self, s: &RunSummary) {
-        let _ = self.handle.emit(
+        self.send(
             "e:summary",
             serde_json::json!({
                 "sid": self.session,
@@ -184,13 +242,13 @@ impl Emitter for AppEmitter {
         );
     }
     fn message_end(&self) {
-        let _ = self.handle.emit("e:message_end", serde_json::json!({ "sid": self.session }));
+        self.send("e:message_end", serde_json::json!({ "sid": self.session }));
     }
     fn done(&self, stopped: bool) {
-        let _ = self.handle.emit("e:done", serde_json::json!({ "sid": self.session, "stopped": stopped }));
+        self.send("e:done", serde_json::json!({ "sid": self.session, "stopped": stopped }));
     }
     fn error(&self, msg: &str) {
-        let _ = self.handle.emit("e:error", serde_json::json!({ "sid": self.session, "message": msg }));
+        self.send("e:error", serde_json::json!({ "sid": self.session, "message": msg }));
     }
 }
 
@@ -203,63 +261,81 @@ struct Status {
 }
 
 #[tauri::command]
-fn get_config(state: tauri::State<AppState>) -> Config {
-    state.config()
+fn get_config(state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
+    let current = state.config.lock().map_err(|_| "Cannot open settings.")?;
+    let mut config = serde_json::to_value(&*current).map_err(|e| e.to_string())?;
+    config["revision"] = state.config_revision.load(Ordering::Relaxed).into();
+    config["protected_host"] = serde_json::json!(state.host.protected);
+    config["key_entry_allowed"] = serde_json::json!(!state.external_code.load(Ordering::SeqCst));
+    Ok(config)
 }
 
-#[tauri::command]
-fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), String> {
+#[tauri::command(async)]
+fn save_config(state: tauri::State<AppState>, config: Config, revision: u64) -> Result<(), String> {
     let mut config = config;
-    // The connection is derived here, never dictated by the client: it must
-    // always be whichever provider serves the selected model. Seed from the
-    // live one first so a config that resolves to nothing (every provider
-    // deleted) keeps a usable base URL instead of silently blanking it.
-    {
-        let cur = state.config();
-        if config.base_url.trim().is_empty() {
-            config.base_url = cur.base_url;
+    let mut cur = state.config.lock().map_err(|_| "Cannot open settings.")?;
+    // Provider revisions alone cannot detect a stale draft that omits a newer connection.
+    if revision != state.config_revision.load(Ordering::Relaxed) {
+        return Err("Settings changed while you were editing. Reopen Settings before saving.".into());
+    }
+    if config.model.is_empty() {
+        config.model = cur.model.clone();
+        config.provider_id = cur.provider_id.clone();
+    }
+    config.disabled_plugins = cur.disabled_plugins.clone();
+    config.disk = cur.disk.clone();
+    config.api_key.clear();
+    config.base_url.clear();
+    config.models.clear();
+    let mut seen = std::collections::HashSet::new();
+    for p in &mut config.providers {
+        if p.key_action == KeyAction::Replace && state.external_code.load(Ordering::SeqCst) {
+            return Err("Restart in protected mode before entering a new credential.".into());
         }
-        if config.api_key.trim().is_empty() {
-            config.api_key = cur.api_key;
+        if !seen.insert(p.id.clone()) {
+            return Err("Duplicate provider ID.".into());
         }
-        if config.model.trim().is_empty() {
-            config.model = cur.model.clone();
-            config.provider_id = cur.provider_id.clone();
+        let previous = cur.provider(&p.id);
+        if previous.is_some_and(|old| old.mode.revision != p.mode.revision) {
+            return Err("A connection changed. Reopen Settings before saving.".into());
         }
-        // Which plugins are off is owned by `set_plugin_enabled`, not by this
-        // form. Taking it from the payload would clear the list every time
-        // Settings was saved, quietly re-enabling a plugin the user rejected.
-        config.disabled_plugins = cur.disabled_plugins;
-        // Persist provider secrets before replacing the live config. Deleting a
-        // provider removes its credential too, so the OS vault cannot collect
-        // orphaned keys forever.
-        let env_key = std::env::var("E_API_KEY")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        for provider in &config.providers {
-            // `get_config` includes the process-local override so requests and
-            // model refreshes use it. A Settings round trip must not turn that
-            // temporary value into a permanent credential.
-            let is_env_override = provider.id == cur.provider_id
-                && env_key.as_deref() == Some(provider.api_key.as_str());
-            if !is_env_override {
-                engine::credentials::save(&provider.id, &provider.api_key)?;
+        p.prepare_edit(previous)?;
+    }
+    let mut staged = Vec::new();
+    let result = (|| {
+        for p in &mut config.providers {
+            if p.key_action == KeyAction::Replace {
+                let id = p.credential_id();
+                engine::credentials::save(&id, &p.api_key)?;
+                staged.push(id);
+            }
+            p.key_action = KeyAction::Keep;
+        }
+        config.normalize();
+        config.save()
+    })();
+    if let Err(e) = result {
+        for id in staged {
+            if let Err(cleanup) = engine::credentials::delete(&id) {
+                return Err(format!("{e} New credential cleanup failed: {cleanup}"));
             }
         }
-        for provider in cur
-            .providers
-            .iter()
-            .filter(|old| !config.providers.iter().any(|new| new.id == old.id))
-        {
-            engine::credentials::delete(&provider.id)?;
+        return Err(e);
+    }
+    let previous = std::mem::replace(&mut *cur, config);
+    state.config_revision.fetch_add(1, Ordering::Relaxed);
+    state.host.revalidate_routes(&cur);
+    let mut obsolete = Vec::new();
+    for p in &previous.providers {
+        let next = cur.provider(&p.id);
+        if next.is_none_or(|n| n.credential_id() != p.credential_id()) {
+            obsolete.push(p.credential_id());
         }
     }
-    config.normalize();
-    if let Ok(mut c) = state.config.lock() {
-        *c = config.clone();
+    drop(cur);
+    for id in obsolete {
+        engine::credentials::delete(&id).map_err(|e| format!("Settings saved, but a previous key could not be removed: {e}"))?;
     }
-    config.save();
     Ok(())
 }
 
@@ -272,18 +348,22 @@ fn list_models(state: tauri::State<AppState>) -> Vec<engine::agent::ModelChoice>
 }
 
 #[tauri::command(async)]
-fn read_attachment(state: tauri::State<'_, AppState>, path: String) -> Result<serde_json::Value, String> {
-    // Resolve relative to the active chat's own project folder, so `@file`
-    // means the same thing as the tools' cwd.
-    let ws = state
-        .store
-        .lock()
-        .map(|st| {
-            let cur = st.current.clone();
-            st.resolved_workspace(&cur)
-        })
-        .unwrap_or_default();
-    let ws = if ws.is_empty() { state.config().workspace } else { ws };
+fn read_attachment(state: tauri::State<'_, AppState>, sid: String, path: String) -> Result<serde_json::Value, String> {
+    let (ws, restricted) = {
+        let st = state.store.lock().map_err(|_| "Cannot read chat.")?;
+        let meta = st.session(&sid).ok_or("Chat not found.")?;
+        if meta.route.as_ref().is_some_and(|r| r.review.is_some()) {
+            return Err("Attachments are unavailable in a read-only review.".into());
+        }
+        (st.resolved_workspace(&sid), state.host.protected || meta.route.is_some_and(|r| r.grant.is_some() || r.mode.kind == Kind::Local))
+    };
+    if restricted {
+        let root = std::path::Path::new(&ws);
+        let path = engine::browse::restricted_path(root, &path)?;
+        let f = engine::browse::read_text(root, &path)?;
+        if f.binary { return Err("Binary attachment withheld.".into()); }
+        return Ok(serde_json::json!({ "path": f.path, "content": f.text }));
+    }
     let p = std::path::Path::new(&path);
     let full = if p.is_absolute() { p.to_path_buf() } else { std::path::PathBuf::from(&ws).join(p) };
     let data = std::fs::read(&full).map_err(|e| format!("{path}: {e}"))?;
@@ -310,20 +390,25 @@ fn list_projects(state: tauri::State<AppState>) -> serde_json::Value {
 #[tauri::command]
 fn new_project(state: tauri::State<AppState>, name: Option<String>, workspace: Option<String>) -> Result<serde_json::Value, String> {
     let mut st = state.store.lock().map_err(|_| "lock")?;
-    let meta = st.project_create(&name.unwrap_or_default(), &workspace.unwrap_or_default());
+    let meta = st.project_create(&name.unwrap_or_default(), &workspace.unwrap_or_default())?;
     serde_json::to_value(&meta).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn rename_project(state: tauri::State<AppState>, id: String, name: String) -> Result<bool, String> {
     let mut st = state.store.lock().map_err(|_| "lock")?;
-    Ok(st.project_rename(&id, &name))
+    st.project_rename(&id, &name)
 }
 
 #[tauri::command]
 fn set_project_workspace(state: tauri::State<AppState>, id: String, workspace: String) -> Result<bool, String> {
     let mut st = state.store.lock().map_err(|_| "lock")?;
-    Ok(st.project_set_workspace(&id, &workspace))
+    let previous = st.project_workspace(&id);
+    let changed = st.project_set_workspace(&id, &workspace)?;
+    if changed && std::path::Path::new(&previous) != std::path::Path::new(&st.project_workspace(&id)) {
+        state.host.revoke_project(&id);
+    }
+    Ok(changed)
 }
 
 /// Lets the UI warn about an unusable project folder before a tool fails on it.
@@ -350,23 +435,41 @@ fn create_project_folder(parent: String, name: String) -> Result<String, String>
 #[tauri::command]
 fn switch_project(state: tauri::State<AppState>, id: String) -> Result<bool, String> {
     let mut st = state.store.lock().map_err(|_| "lock")?;
-    Ok(st.project_switch(&id))
+    st.project_switch(&id)
 }
 
 #[tauri::command]
-fn set_session_model(state: tauri::State<AppState>, id: String, model: String, provider: Option<String>) -> Result<(), String> {
-    // Resolve here rather than trusting the caller: the chat has to record a
-    // provider that really serves this model, or its next run would be sent to
-    // whichever provider happened to be active globally.
-    let provider = state.config().resolve_provider_id(&model, &provider.unwrap_or_default());
-    state.store.lock().map_err(|_| "lock")?.set_model(&id, &model, &provider);
-    Ok(())
+fn set_session_model(state: tauri::State<AppState>, id: String, target: connections::Destination) -> Result<(), String> {
+    let cfg = state.config();
+    let next = Route::resolve(&cfg, &target.model, &target.provider)?;
+    target.check(&next)?;
+    let mut store = state.store.lock().map_err(|_| "lock")?;
+    if state.is_running(&id) || state.compactions.lock().map_err(|_| "Cannot access active requests.")?.contains_key(&id) {
+        return Err("Stop the run before changing models.".into());
+    }
+    let chat = store.session(&id).ok_or("Chat not found.")?;
+    if chat.route.as_ref().is_some_and(|r| r.review.is_some()) {
+        return Err("A review is tied to the approved recipient. Start a new chat.".into());
+    }
+    if !store.get_history(&id)?.is_empty() {
+        let previous = connections::route(&cfg, &chat, false)?;
+        if previous.review.is_some() || previous.grant.is_some() || previous.mode.kind.copilot()
+            || previous.mode.kind == Kind::Azure || previous.mode.wire == Wire::Responses {
+            if previous.same_destination(&next) && previous.model == next.model { return Ok(()); }
+            return Err("This chat is bound to its original model. Start a new chat to change destinations.".into());
+        }
+        if !previous.same_destination(&next) {
+            return Err("Changing recipients would forward this chat. Start a new chat instead.".into());
+        }
+    }
+    store.set_route(&id, next)
 }
 
 /// Plugins visible from this chat's project, with the ones the user switched
 /// off already marked — the frontend never has to re-derive that.
 #[tauri::command(async)]
 fn list_plugins(state: tauri::State<'_, AppState>, workspace: Option<String>) -> Vec<engine::plugins::PluginInfo> {
+    if state.host.protected { return Vec::new(); }
     let off = state.config().disabled_plugins;
     plugins::discover(workspace.as_deref())
         .into_iter()
@@ -378,7 +481,10 @@ fn list_plugins(state: tauri::State<'_, AppState>, workspace: Option<String>) ->
 }
 
 #[tauri::command(async)]
-fn get_plugin(name: String, workspace: Option<String>) -> Result<serde_json::Value, String> {
+fn get_plugin(state: tauri::State<'_, AppState>, name: String, workspace: Option<String>) -> Result<serde_json::Value, String> {
+    if state.host.protected { return Err("External plugins are unavailable in protected mode.".into()); }
+    // Dropping callbacks cannot undo arbitrary JS already executed in this WebView.
+    state.external_code.store(true, Ordering::SeqCst);
     plugins::get_plugin(&name, workspace.as_deref())
         .map(|(info, src)| serde_json::json!({ "manifest": info, "source": src }))
 }
@@ -387,16 +493,25 @@ fn get_plugin(name: String, workspace: Option<String>) -> Result<serde_json::Val
 /// stay rejected across restarts.
 #[tauri::command]
 fn set_plugin_enabled(state: tauri::State<AppState>, name: String, enabled: bool) -> Result<(), String> {
-    let mut cfg = state.config();
+    if name.starts_with("included:") && !engine::integrations::included(&name) {
+        return Err("Unknown included plugin.".into());
+    }
+    let mut live = state.config.lock().map_err(|_| "Cannot open settings.")?;
+    let was_enabled = !live.disabled_plugins.contains(&name);
+    if enabled == was_enabled {
+        return Ok(());
+    }
+    let mut cfg = live.clone();
     cfg.disabled_plugins.retain(|n| n != &name);
     if !enabled {
-        cfg.disabled_plugins.push(name);
+        cfg.disabled_plugins.push(name.clone());
         cfg.disabled_plugins.sort();
     }
-    if let Ok(mut c) = state.config.lock() {
-        *c = cfg.clone();
+    cfg.save()?;
+    *live = cfg;
+    if !enabled && engine::integrations::included(&name) {
+        state.host.disable_plugin(&name, &live.disabled_plugins);
     }
-    cfg.save();
     Ok(())
 }
 
@@ -405,6 +520,9 @@ fn set_plugin_enabled(state: tauri::State<AppState>, name: String, enabled: bool
 /// leaving a tool silently missing.
 #[tauri::command]
 fn set_plugin_tools(state: tauri::State<AppState>, tools: Vec<engine::plugins::PluginToolDef>) -> Vec<String> {
+    if state.host.protected {
+        return if tools.is_empty() { vec![] } else { vec!["No external tools in protected mode.".into()] };
+    }
     state.tools.set_plugin_tools(tools)
 }
 
@@ -430,48 +548,25 @@ fn plugin_veto_result(id: String, reason: Option<String>) {
 /// itself: plugin veto, then approval for risky tools, then execution. A
 /// refusal is a result (`ok: false`), not an error, so the script's promise
 /// rejects with the reason instead of the round-trip collapsing.
-#[tauri::command(async)]
-fn codemode_tool_call(
-    state: tauri::State<'_, AppState>,
+#[tauri::command]
+async fn codemode_tool_call(
+    app: tauri::AppHandle,
     sid: String,
     session: String,
+    call_id: String,
     name: String,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    if !engine::codemode::run_active(&sid) {
-        return Err("no such codemode run".to_string());
-    }
-    // No recursion: a script that could start scripts could outrun every
-    // timeout and output cap put on it.
-    if name == "codemode" {
-        return Ok(serde_json::json!({
-            "ok": false,
-            "output": "codemode cannot be called from inside a codemode script"
-        }));
-    }
-    let ws = state.store.lock().map_err(|_| "lock")?.resolved_workspace(&session);
-    let cfg = state.config();
-    let yolo = cfg.yolo;
-    // The same conjunction the agent loop uses, so a script's calls and the
-    // model's own can never be gated differently.
-    let sandboxed = cfg.sandbox && engine::mxc::available();
-    if let Some(reason) = plugins::veto(&session, &name, &arguments) {
-        return Ok(serde_json::json!({ "ok": false, "output": format!("Blocked by a plugin: {reason}") }));
-    }
-    if engine::tools::RISKY.contains(&name.as_str()) && !yolo && !sandboxed {
-        let tc = engine::ToolCall { id: String::new(), name: name.clone(), arguments: arguments.clone() };
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let preview = engine::agent::tool_preview(&tc);
-        if !engine::approval::request(&session, &name, &preview, &cancelled) {
-            return Ok(serde_json::json!({ "ok": false, "output": "Denied by user" }));
-        }
-    }
-    let ctx = engine::tools::ToolContext {
-        workspace: ws.into(),
-        session: session.clone(),
-        sandbox: sandboxed,
-    };
-    let (ok, output) = engine::tools::run_tool(&state.tools, &ctx, &name, arguments);
+    let run = engine::codemode::owner(&sid).filter(|r| r.ctx.session == session)
+        .ok_or("No such Codemode run for this chat.")?;
+    let tc = ToolCall { id:format!("{sid}-{call_id}"), name, arguments };
+    let events = AppEmitter::for_run(app, &run);
+    let shown = run.access.display(&tc);
+    events.tool_call(&shown);
+    let (ok, output) = tauri::async_runtime::spawn_blocking(move || {
+        tauri::async_runtime::block_on(run.invoke(tc, Some(sid)))
+    }).await.map_err(|_| "Codemode worker stopped.")?;
+    events.tool_result(&shown.id, &shown.name, ok, &output);
     Ok(serde_json::json!({ "ok": ok, "output": output }))
 }
 
@@ -481,6 +576,11 @@ fn codemode_tool_call(
 #[tauri::command(async)]
 fn sandbox_available() -> bool {
     engine::mxc::available()
+}
+
+#[tauri::command(async)]
+fn copilot_installed() -> bool {
+    engine::copilot::installed()
 }
 
 /// The frontend's answer to `e:codemode_run`: the run's shaped output.
@@ -505,7 +605,7 @@ fn list_mcp_servers() -> Vec<engine::mcp::McpStatus> {
 /// and skills are re-read by the frontend, which owns their runtime.
 #[tauri::command(async)]
 fn reload_extensions(state: tauri::State<'_, AppState>, workspace: Option<String>) {
-    engine::mcp::load(state.tools.clone(), workspace);
+    if !state.host.protected { engine::mcp::load(state.tools.clone(), workspace); }
 }
 
 #[tauri::command]
@@ -516,7 +616,9 @@ fn approval_resolve(id: String, approved: bool) {
 #[tauri::command]
 fn project_remove(state: tauri::State<AppState>, id: String) -> Result<bool, String> {
     let mut st = state.store.lock().map_err(|_| "lock")?;
-    Ok(st.project_remove(&id))
+    let removed = st.project_remove(&id)?;
+    if removed { state.host.revoke_project(&id); }
+    Ok(removed)
 }
 
 #[tauri::command(async)]
@@ -547,15 +649,37 @@ fn workspace_snapshot(state: tauri::State<'_, AppState>, id: String) -> Result<b
 
 #[tauri::command(async)]
 fn workspace_revert(state: tauri::State<'_, AppState>, id: String) -> Result<bool, String> {
-    let ws = state.store.lock().map_err(|_| "lock")?.resolved_workspace(&id);
-    if ws.is_empty() {
-        return Ok(false);
+    let target = || {
+        let store = state.store.lock().map_err(|_| "Cannot access the active chat.")?;
+        let chat = store.session(&id).ok_or("Chat not found.")?;
+        if state.host.protected || store.current != id || state.is_running(&id)
+            || chat.route.as_ref().is_none_or(|r| r.grant.is_some() || r.review.is_some() || r.mode.kind == Kind::Local)
+        {
+            return Err("Select a stopped, writable chat first.");
+        }
+        let ws = store.resolved_workspace(&id);
+        if !std::path::Path::new(&ws).is_absolute() {
+            return Err("Choose a project folder first.");
+        }
+        Ok(ws)
+    };
+    let ws = target()?;
+    approval::confirm(
+        &format!("Discard ALL unstaged changes to tracked files in this folder?\n\n{ws}\n\nThis includes edits you or other chats made before or after this run. This cannot be undone. Staged changes, untracked files and remote actions are not affected."),
+        &AtomicBool::new(false),
+    )?;
+    if target()? != ws {
+        return Err("The chat folder changed. No files were discarded.".into());
     }
     let out = engine::quiet_command("git")
-        .args(["checkout", "--", "."])
+        .args(["restore", "--worktree", "--", "."])
         .current_dir(&ws)
-        .output();
-    Ok(out.map(|o| o.status.success()).unwrap_or(false))
+        .output()
+        .map_err(|e| format!("Could not run Git: {e}"))?;
+    if !out.status.success() {
+        return Err("Git could not restore the working files. Check the working tree.".into());
+    }
+    Ok(true)
 }
 
 /// Byte-safe substring around a match: slicing a UTF-8 string at arbitrary
@@ -584,11 +708,14 @@ fn search_sessions(state: tauri::State<'_, AppState>, query: String) -> Result<s
         return Ok(serde_json::json!({ "results": results }));
     }
     for meta in &st.sessions {
+        if !state.host.protected && meta.route.as_ref().is_some_and(|r| r.grant.is_some()) {
+            continue;
+        }
         if meta.name.to_lowercase().contains(&q) {
             results.push(serde_json::json!({ "session_id": meta.id, "session_name": meta.name, "snippet": meta.name, "project": meta.project }));
             continue;
         }
-        for m in &st.get_history(&meta.id) {
+        for m in &st.get_history(&meta.id)? {
             if m.role == "system" {
                 continue;
             }
@@ -647,29 +774,31 @@ fn new_session(app: tauri::AppHandle, state: tauri::State<'_, AppState>, name: O
     // Resolve the provider up front so a chat started on a model from a
     // non-default provider keeps that connection on its first run.
     let model = model.unwrap_or_default();
-    let provider = if model.is_empty() {
-        String::new()
-    } else {
-        state.config().resolve_provider_id(&model, &provider.unwrap_or_default())
-    };
+    let cfg = state.config();
+    let provider = provider.unwrap_or_default();
+    let route = if model.is_empty() { None } else { Some(Route::resolve(&cfg, &model, &provider)?) };
     let mut st = state.store.lock().map_err(|_| "lock")?;
     // Chats are created inside the current project, so aim it at the folder the
     // user clicked "+" on rather than wherever they happened to be last.
     if let Some(p) = project.filter(|p| !p.trim().is_empty()) {
-        st.project_switch(p.trim());
+        if !st.project_switch(p.trim())? { return Err("Project not found.".into()); }
     }
     // The worktree is only *promised* here. Checking out a copy of the project
     // takes seconds on a large repository, and doing it before returning is
     // what made opening a task look like the app had hung. The build starts in
     // the background instead, so it is usually finished by the time the first
     // message is sent, and the first run waits for it if it is not.
-    let meta = st.create(
+    let mut meta = st.create(
         &name.unwrap_or_default(),
         &workspace.unwrap_or_default(),
         &model,
         &provider,
-        state.config().task_worktrees,
-    );
+        cfg.task_worktrees,
+    )?;
+    if let Some(route) = route {
+        st.set_route(&meta.id, route.clone())?;
+        meta.route = Some(route);
+    }
     drop(st);
     if meta.worktree_pending {
         start_task_worktree(&app, &meta.id);
@@ -771,9 +900,7 @@ fn prepare_task_worktree_locked(
         return Ok(());
     }
     if !state.config().task_worktrees {
-        if let Ok(mut store) = state.store.lock() {
-            store.set_worktree_pending(id, false);
-        }
+        state.store.lock().map_err(|_| "lock")?.set_worktree_pending(id, false)?;
         let _ = app.emit("e:sessions_changed", serde_json::json!({ "sid": id }));
         return Ok(());
     }
@@ -851,7 +978,7 @@ fn provision_session_worktree(
                     &worktree.workspace,
                     &worktree.base,
                     &worktree.branch,
-                )
+                )?
                 .ok_or_else(|| "task disappeared while its worktree was being created".to_string())
             });
             if saved.is_err() {
@@ -864,9 +991,7 @@ fn provision_session_worktree(
         Ok(None) => {
             let mut settled = meta.clone();
             settled.worktree_pending = false;
-            if let Ok(mut store) = state.store.lock() {
-                store.set_worktree_pending(&meta.id, false);
-            }
+            state.store.lock().map_err(|_| "lock")?.set_worktree_pending(&meta.id, false)?;
             Ok(settled)
         }
         // The task keeps its promise of a worktree and stays pending: the run
@@ -972,22 +1097,24 @@ fn drop_snapshot_stashes(ws: &str, id: &str) {
 }
 
 #[tauri::command(async)]
-fn delete_session(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
-    // Stop the run first: otherwise it keeps streaming into a chat that is gone
-    // and re-creates its history file on the next save.
-    state.cancel(&id);
+fn delete_session(state: tauri::State<'_, AppState>, id: String, worktree: Option<String>) -> Result<(), String> {
     // Wait for speculative provisioning before removing the task. Otherwise
     // its worker can publish a terminal status after the frontend has deleted
     // the chat, or attach a worktree that cleanup never learned about.
     let gate = state.worktree_gate(&id);
     let provisioning = gate.lock().unwrap_or_else(|e| e.into_inner());
-    let meta = state
-        .store
-        .lock()
-        .map_err(|_| "lock")?
-        .session(&id)
-        .ok_or_else(|| "session not found".to_string())?;
-    state.store.lock().map_err(|_| "lock")?.remove(&id);
+    let mut store = state.store.lock().map_err(|_| "Cannot open the chat list.")?;
+    let meta = store.session(&id).ok_or("Chat not found.")?;
+    if state.is_running(&id) || state.compactions.lock().map_err(|_| "Cannot access active requests.")?.contains_key(&id) {
+        return Err("Stop this chat before deleting it.".into());
+    }
+    meta.check_delete_target(worktree.as_deref())?;
+    if meta.route.as_ref().is_some_and(|route| route.mode.kind.copilot()) && engine::copilot::has_session(&id) {
+        engine::copilot::delete_session(&id)?;
+    }
+    store.remove(&id)?;
+    drop(store);
+    engine::jobs::stop_session(&id);
     state.forget_worktree_gate(&id);
     drop(provisioning);
     // Everything left is disk work — killing terminals waits on the children,
@@ -1043,6 +1170,8 @@ fn sweep_orphan_worktrees_in(root: &std::path::Path, live: &[String]) {
             project: String::new(),
             model: String::new(),
             provider: String::new(),
+            route: None,
+            last_run: None,
             state: String::new(),
             managed_worktree: true,
             worktree_base: worktree_base_of(&path).unwrap_or_default(),
@@ -1070,7 +1199,10 @@ fn worktree_base_of(path: &std::path::Path) -> Option<String> {
 fn fork_session(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: String, name: Option<String>) -> Result<serde_json::Value, String> {
     let pending = state.config().task_worktrees;
     let mut st = state.store.lock().map_err(|_| "lock")?;
-    let meta = st.fork(&id, &name.unwrap_or_default(), pending).ok_or("session not found")?;
+    if st.session(&id).and_then(|m| m.route).is_some_and(|r| r.mode.kind.copilot() || r.review.is_some()) {
+        return Err("This runtime does not support forking its continuation. Start a new chat.".into());
+    }
+    let meta = st.fork(&id, &name.unwrap_or_default(), pending)?.ok_or("session not found")?;
     drop(st);
     if meta.worktree_pending {
         start_task_worktree(&app, &meta.id);
@@ -1081,35 +1213,24 @@ fn fork_session(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: St
 #[tauri::command]
 fn rename_session(state: tauri::State<AppState>, id: String, name: String) -> Result<bool, String> {
     let mut st = state.store.lock().map_err(|_| "lock")?;
-    Ok(st.rename_session(&id, &name))
+    st.rename_session(&id, &name)
 }
 
 #[tauri::command]
-async fn compact_session(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: String) -> Result<serde_json::Value, String> {
+async fn compact_session(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: String, target: connections::Destination) -> Result<serde_json::Value, String> {
     use engine::Msg;
     // Rewriting history under a live run would race with the agent's own saves.
     if state.is_running(&id) {
         return Err("chat is running".into());
     }
-    let hist: Vec<engine::Msg> = state.store.lock().map(|st| st.get_history(&id)).unwrap_or_default();
+    let Prepared { config:client_cfg, access, history:hist, mut writer, .. } = state.prepare(&id, Some(&target))?;
     let non_system = hist.iter().filter(|m| m.role != "system").count();
     // Nothing worth compacting: keeping the tail already covers the whole
     // conversation, so summarising would burn a request and lose fidelity.
-    if non_system <= KEEP_RECENT + MIN_COMPACT_GAIN {
+    if non_system <= KEEP_RECENT + MIN_COMPACT_GAIN || access.route.mode.kind.copilot() || access.route.review.is_some() {
         return Ok(serde_json::json!({ "messages": hist.len(), "compacted": false }));
     }
 
-    let mut client_cfg = state.config();
-    // Summarise with the chat's own model, on its own provider — compacting a
-    // chat must not silently bill (or fail against) a different connection.
-    let (sess_model, sess_prov) = state
-        .store
-        .lock()
-        .map(|st| (st.model(&id), st.provider(&id)))
-        .unwrap_or_default();
-    if !sess_model.is_empty() {
-        client_cfg.use_model(&sess_model, &sess_prov);
-    }
     let split = engine::keep_split(&hist, client_cfg.active_context_window());
     if split == 0 {
         return Ok(serde_json::json!({ "messages": hist.len(), "compacted": false }));
@@ -1129,7 +1250,7 @@ async fn compact_session(app: tauri::AppHandle, state: tauri::State<'_, AppState
 
     // Read before the config is taken apart to build the connection.
     let effort = client_cfg.active_reasoning_effort();
-    let provider = engine::provider::ChatProvider::with_session(
+    let mut provider = engine::provider::ChatProvider::with_session(
         client_cfg.base_url,
         client_cfg.api_key,
         client_cfg.model,
@@ -1139,6 +1260,7 @@ async fn compact_session(app: tauri::AppHandle, state: tauri::State<'_, AppState
         effort,
         id.clone(),
     );
+    provider.responses = access.route.mode.wire == Wire::Responses;
     let prompt = vec![Msg::text(
         "user",
         format!(
@@ -1150,18 +1272,23 @@ async fn compact_session(app: tauri::AppHandle, state: tauri::State<'_, AppState
     // treatment — and the same on-screen explanation while it waits. That wait
     // is exactly when Stop gets pressed, so it is cancellable too.
     let cancelled = state.begin_compaction(&id);
-    let emit = AppEmitter { handle: app, session: id.clone() };
-    let summary = provider
-        .chat(&prompt, &[], |_| {}, |_| {}, |n| emit.retry(n), &cancelled)
-        .await
-        .map(|c| c.text)
-        .unwrap_or_default();
+    access.watch(&cancelled);
+    let emit = AppEmitter { handle: app, session: id.clone(), run:None };
+    let summary = async {
+        if let Some(key) = access.credential(&cancelled).await? {
+            provider.api_key = key;
+        }
+        access.check(&cancelled)?;
+        provider.chat(&prompt, &[], |_| {}, |_| {}, |n| emit.retry(n), &cancelled).await.map(|c| c.text)
+    }.await;
     state.end_compaction(&id);
     if cancelled.load(Ordering::SeqCst) {
         // Stopped mid-summary: leave the history untouched and say so, so the
         // caller drops the send instead of treating it as a failed compaction.
         return Ok(serde_json::json!({ "messages": hist.len(), "compacted": false, "stopped": true }));
     }
+    access.check(&cancelled)?;
+    let summary = summary?;
     if summary.trim().is_empty() {
         // Don't destroy history when summarization failed.
         return Err("could not summarize".into());
@@ -1176,9 +1303,11 @@ async fn compact_session(app: tauri::AppHandle, state: tauri::State<'_, AppState
     let n = new_hist.len();
     let kept = keep.len();
     new_hist.extend(keep);
-    if let Ok(st) = state.store.lock() {
-        st.set_history(&id, new_hist);
+    let st = state.store.lock().map_err(|_| "Cannot save summary.")?;
+    if st.session(&id).and_then(|m| m.route).as_ref() != Some(&access.route) {
+        return Err("Model changed during compaction.".into());
     }
+    writer.checkpoint(&new_hist)?;
     Ok(serde_json::json!({ "messages": n + kept, "compacted": true, "dropped": split.saturating_sub(n) }))
 }
 
@@ -1210,7 +1339,7 @@ fn context_budget(state: tauri::State<AppState>, sid: Option<String>) -> u64 {
 fn switch_session(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: String) -> Result<bool, String> {
     let switched = {
         let mut st = state.store.lock().map_err(|_| "lock")?;
-        st.switch(&id)
+        st.switch(&id)?
     };
     if switched && task_has_pending_worktree(&state, &id).unwrap_or(false) {
         start_task_worktree(&app, &id);
@@ -1218,12 +1347,22 @@ fn switch_session(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: 
     Ok(switched)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_session(state: tauri::State<AppState>, id: String) -> Result<serde_json::Value, String> {
     let st = state.store.lock().map_err(|_| "lock")?;
     let model = st.model(&id);
     let provider = st.provider(&id);
-    let h = st.get_history(&id);
+    let meta = st.session(&id).ok_or("Chat not found.")?;
+    let locked = !state.host.protected && meta.route.as_ref().is_some_and(|r| r.grant.is_some());
+    let h = if locked {
+        vec![engine::Msg::error("Restart in protected mode to open this chat.")]
+    } else {
+        st.get_history(&id)?
+    };
+    drop(st);
+    let review_current = meta.route.as_ref().and_then(|r| r.review.as_ref()).map(|review| {
+        review::current(&state, review, &h)
+    });
     let list: Vec<serde_json::Value> = h
         .iter()
         .filter(|m| m.role != "system")
@@ -1263,6 +1402,8 @@ fn get_session(state: tauri::State<AppState>, id: String) -> Result<serde_json::
         "messages": list,
         "model": model,
         "provider": provider,
+        "route": meta.route,
+        "review_current": review_current,
         "running": state.is_running(&id),
         // Lets the UI reason about context pressure before the first run of
         // this app session reports real usage. Counts tool traffic, which the
@@ -1278,11 +1419,24 @@ fn get_session(state: tauri::State<AppState>, id: String) -> Result<serde_json::
 /// Settings edits a copy, and Cancel has to really cancel.
 #[tauri::command]
 async fn refresh_models(
+    state: tauri::State<'_, AppState>,
     provider: engine::agent::ProviderItem,
 ) -> Result<engine::agent::ProviderItem, String> {
     let mut provider = provider;
+    let cfg = state.config();
+    if provider.key_action == KeyAction::Replace && state.external_code.load(Ordering::SeqCst) {
+        return Err("Restart in protected mode before entering a new credential.".into());
+    }
+    if matches!(provider.mode.kind, Kind::Azure | Kind::Copilot) {
+        return Err("Add a deployment or Copilot model ID by hand. This connection does not use /models.".into());
+    }
+    provider.prepare_edit(cfg.provider(&provider.id))?;
+    if provider.mode.kind == Kind::Local && cfg.disabled_plugins.iter().any(|s| s == "included:local") {
+        return Err("Foundry Local is disabled.".into());
+    }
     let listed = describe(&provider, &mut None).await?;
     provider.absorb(listed);
+    provider.mode.revision = cfg.provider(&provider.id).map_or(0, |p| p.mode.revision);
     Ok(provider)
 }
 
@@ -1348,25 +1502,14 @@ async fn models_catalog() -> Option<serde_json::Value> {
 async fn fetch_listing(provider: &engine::agent::ProviderItem) -> Result<Vec<engine::provider::ModelInfo>, String> {
     // Identified like any other call: same user agent, an install-stable id in
     // the session header, since a listing belongs to no conversation.
-    let client = reqwest::Client::builder()
-        .user_agent(engine::identity::agent())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("could not build http client: {e}"))?;
+    let client = engine::integrations::client()?;
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
     let mut req = client.get(&url);
     req = req.header(engine::identity::SESSION_HEADER, engine::identity::anonymous_session());
     if !provider.api_key.is_empty() {
         req = req.bearer_auth(&provider.api_key);
     }
-    let resp = req.send().await.map_err(|e| format!("request failed: {e}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let cut: String = body.chars().take(300).collect();
-        return Err(format!("provider returned {status}: {cut}"));
-    }
-    let v: serde_json::Value = resp.json().await.map_err(|e| format!("bad json: {e}"))?;
+    let v = engine::integrations::request_json(req, &AtomicBool::new(false)).await?;
     let listed = engine::provider::parse_models(&v);
     if listed.is_empty() {
         return Err("the provider listed no models".into());
@@ -1380,7 +1523,10 @@ async fn fetch_listing(provider: &engine::agent::ProviderItem) -> Result<Vec<eng
 /// Only capabilities are updated — the shelf itself is left to the user — and
 /// a provider that fails to answer simply keeps what it had.
 async fn refresh_capabilities(handle: tauri::AppHandle) {
-    let providers: Vec<_> = handle.state::<AppState>().config().providers.into_iter().filter(|p| p.is_usable()).collect();
+    let providers: Vec<_> = handle.state::<AppState>().config().providers.into_iter()
+        // Azure and Copilot don't list over /models; Foundry Local isn't woken at startup.
+        .filter(|p| p.is_usable() && !matches!(p.mode.kind, Kind::Azure | Kind::Copilot | Kind::Local))
+        .collect();
     let mut changed = false;
     let mut catalog = None;
     for p in providers {
@@ -1417,12 +1563,14 @@ fn get_status(state: tauri::State<AppState>) -> Status {
 /// screen instead of a silently idle chat.
 fn abort_run(handle: &tauri::AppHandle, sid: &str, message: &str) {
     let state = handle.state::<AppState>();
-    state.end_run(sid);
-    if let Ok(mut st) = state.store.lock() {
-        st.set_state(sid, "error");
+    let saved = state.store.lock().map_err(|_| "Cannot open session index.".to_string())
+        .and_then(|mut st| st.set_state(sid, "error"));
+    let emit = AppEmitter { handle: handle.clone(), session: sid.to_string(), run:None };
+    match saved {
+        Ok(()) => emit.error(message),
+        Err(e) => emit.error(&format!("{message} Could not save run state: {e}")),
     }
-    let emit = AppEmitter { handle: handle.clone(), session: sid.to_string() };
-    emit.error(message);
+    state.end_run(sid);
     emit.done(false);
 }
 
@@ -1432,33 +1580,36 @@ async fn send_text(
     state: tauri::State<'_, AppState>,
     text: String,
     images: Option<Vec<String>>,
-    sid: Option<String>,
+    sid: String,
+    target: connections::Destination,
 ) -> Result<String, String> {
-    // The target chat is explicit: a message typed in one chat must never land
-    // in another just because the user switched tabs before it was sent.
-    let session = match sid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        Some(s) => s,
-        None => state.store.lock().map(|st| st.current.clone()).unwrap_or_default(),
-    };
-    if session.is_empty() {
-        return Err("no chat selected".into());
-    }
+    launch_turn(app, &state, text, images, sid, Some(target))
+}
 
+fn launch_turn(
+    app: tauri::AppHandle, state: &AppState, text: String, images: Option<Vec<String>>,
+    session: String, target: Option<connections::Destination>,
+) -> Result<String, String> {
     let text = text.trim_start_matches('\u{feff}').trim().to_string();
     if text.is_empty() {
         return Err("empty message".into());
     }
 
-    let cancelled = state.begin_run(&session).ok_or("this chat is already running")?;
-
-    if let Ok(mut st) = state.store.lock() {
-        st.set_state(&session, "busy");
-    }
+    let cancelled = {
+        let store = state.store.lock().map_err(|_| "Cannot access sessions.")?;
+        let meta = store.session(&session).ok_or("Chat not found.")?;
+        // Only a natively approved review uses its own fixed route without a composer selection.
+        if target.is_none() != meta.route.as_ref().is_some_and(|r| r.review.is_some()) {
+            return Err("A review is read only. Request a new review for a changed diff.".into());
+        }
+        if let (Some(expected), Some(saved)) = (&target, &meta.route) {
+            expected.check(saved)?;
+        }
+        state.begin_run(&session).ok_or("this chat is already running")?
+    };
 
     let images = images.unwrap_or_default();
     let handle = app.clone();
-    let save_handle = app.clone();
-    let save_sess = session.clone();
     let run_sess = session.clone();
 
     // Each run gets its own thread and single-threaded runtime. The agent loop
@@ -1469,33 +1620,14 @@ async fn send_text(
         .spawn(move || {
             // Everything the run needs is gathered in this block so the borrow
             // of `handle` ends before the async body takes ownership of it.
-            let prepared = {
+            let prepared = prepare_task_worktree(&handle, &run_sess).and_then(|_| {
                 let state = handle.state::<AppState>();
-
-                // The task's own worktree is built here, on its first run, not
-                // when it was opened: a checkout of a large project takes
-                // seconds, and that cost belongs behind a chat that is visibly
-                // working rather than in front of the click that created it.
-                match prepare_task_worktree(&handle, &run_sess) {
-                    Ok(()) => state
-                        .store
-                        .lock()
-                        .map(|st| {
-                            (
-                                state.config(),
-                                state.tools.clone(),
-                                st.get_history(&run_sess),
-                                st.resolved_workspace(&run_sess),
-                                st.model(&run_sess),
-                                st.provider(&run_sess),
-                                st.project_context(&run_sess),
-                            )
-                        })
-                        .map_err(|_| "internal lock".to_string()),
-                    Err(e) => Err(e),
-                }
-            };
-            let (mut config, tools, history, session_ws, session_model, session_prov, project) =
+                let Prepared { config, access, project, history, writer } = state.prepare(&run_sess, target.as_ref())?;
+                let run = Run::new(&config, run_sess.clone(), state.tools.clone(), access, cancelled);
+                state.store.lock().map_err(|_| "Cannot access sessions.")?.start_run(&run_sess, &run.id)?;
+                Ok((config, state.tools.clone(), history, project, run, writer))
+            });
+            let (config, tools, history, project, run, mut writer) =
                 match prepared {
                     Ok(p) => p,
                     Err(e) => {
@@ -1503,18 +1635,6 @@ async fn send_text(
                         return;
                     }
                 };
-            // The chat's own project decides where tools run. Falling back to the
-            // global setting here is what let a chat in one project (or in the
-            // project-less Tasks area) operate on an unrelated project's folder.
-            if !session_ws.is_empty() {
-                config.workspace = session_ws;
-            }
-            if !session_model.is_empty() {
-                // Follow the model to its provider: a chat can be on a model from
-                // any enabled provider, so its base URL and key have to move with
-                // it.
-                config.use_model(&session_model, &session_prov);
-            }
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
@@ -1528,30 +1648,23 @@ async fn send_text(
                 agent.provider.session = run_sess.clone();
                 agent.project = project;
                 agent.set_history(history);
-                agent.save = Some(Box::new(move |msgs: &[crate::engine::Msg]| {
-                    if let Ok(st) = save_handle.state::<AppState>().store.lock() {
-                        st.set_history(&save_sess, msgs.to_vec());
-                    }
-                }));
+                agent.save = Some(Box::new(move |msgs| writer.checkpoint(msgs)));
 
-                let emit = AppEmitter { handle: handle.clone(), session: run_sess.clone() };
-                let stats = agent.run(&text, &images, &emit, &cancelled).await;
+                let emit = Arc::new(AppEmitter::for_run(handle.clone(), &run));
+                let mut stats = agent.run(&text, &images, emit.clone(), run).await;
 
                 let state = handle.state::<AppState>();
-                state.end_run(&run_sess);
                 let sess_state = if stats.error.is_some() { "error" } else { "idle" };
-                let history = agent.history();
-                if let Ok(mut st) = state.store.lock() {
-                    st.set_state(&run_sess, sess_state);
-                    st.set_history(&run_sess, history);
-                };
+                if let Err(error) = state.store.lock().map_err(|_| "Cannot open session index.".to_string())
+                    .and_then(|mut st| st.set_state(&run_sess, sess_state)) {
+                    stats.error = Some(format!("Cannot save run outcome: {error}"));
+                }
+                state.end_run(&run_sess);
+                stats.finish(emit.as_ref());
             });
         })
         .map_err(|e| {
             state.end_run(&session);
-            if let Ok(mut st) = state.store.lock() {
-                st.set_state(&session, "error");
-            }
             format!("could not start run: {e}")
         })?;
 
@@ -1581,7 +1694,11 @@ fn clear_session(state: tauri::State<AppState>, sid: Option<String>) -> Result<(
     if state.is_running(&session) {
         return Err("chat is running".into());
     }
-    state.store.lock().map_err(|_| "lock")?.set_history(&session, Vec::new());
+    let st = state.store.lock().map_err(|_| "lock")?;
+    if st.session(&session).and_then(|s| s.route).is_some_and(|r| r.mode.kind.copilot() || r.review.is_some()) {
+        return Err("Start a new chat rather than reusing an existing runtime continuation.".into());
+    }
+    st.set_history(&session, Vec::new())?;
     Ok(())
 }
 
@@ -1620,6 +1737,7 @@ fn ui_ready(state: tauri::State<AppState>) {
 /// workspace would make `fs` a browser for the whole disk and `pty` a shell
 /// anywhere, so that decision never leaves the backend.
 fn pane_sid(state: &tauri::State<'_, AppState>, sid: Option<String>) -> Result<String, String> {
+    if state.host.protected { return Err("Extension panes are unavailable in protected mode.".into()); }
     let store = state.store.lock().map_err(|_| "lock")?;
     Ok(match sid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         Some(s) => s,
@@ -1736,12 +1854,16 @@ fn pty_alive(state: tauri::State<'_, AppState>, sid: Option<String>, id: String)
     }
 }
 
-pub fn run() {
-    let config = Config::from_env();
+pub fn run() -> Result<(), String> {
+    let config = Config::from_env()?;
+    let host = Arc::new(Host::open(config.protected)?);
     let state = AppState {
         config: Mutex::new(config),
+        config_revision: AtomicU64::new(0),
+        host,
+        external_code: AtomicBool::new(false),
         tools: Arc::new(ToolRegistry::new()),
-        store: Mutex::new(engine::sessions::SessionStore::new()),
+        store: Mutex::new(engine::sessions::SessionStore::try_new()?),
         runs: Mutex::new(HashMap::new()),
         compactions: Mutex::new(HashMap::new()),
         worktree_gates: Mutex::new(HashMap::new()),
@@ -1757,20 +1879,21 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
-                // Never trap the user: if the UI hasn't booted it cannot draw
-                // the prompt, and a second attempt while the prompt is already
-                // up is taken as "yes, really". Both fall through to a normal
-                // close instead of preventing it.
+                // Until the renderer is ready it cannot draw a confirmation.
                 if !state.ui_ready.load(Ordering::SeqCst) {
                     return;
                 }
                 if state.close_pending.swap(true, Ordering::SeqCst) {
+                    api.prevent_close();
                     return;
                 }
-                api.prevent_close();
                 let running: Vec<String> =
                     state.runs.lock().map(|r| r.keys().cloned().collect()).unwrap_or_default();
-                let _ = window.emit("e:close_requested", serde_json::json!({ "running": running }));
+                if window.emit("e:close_requested", serde_json::json!({ "running": running })).is_ok() {
+                    api.prevent_close();
+                } else {
+                    state.close_pending.store(false, Ordering::SeqCst);
+                }
             }
         })
         .setup(|app| {
@@ -1788,7 +1911,7 @@ pub fn run() {
             // MCP servers start against the chat's project folder, so a
             // server told to serve "." serves the project rather than
             // wherever the app was launched from.
-            {
+            if !app.state::<AppState>().host.protected {
                 let h = app.handle().clone();
                 std::thread::spawn(move || {
                     let state = h.state::<AppState>();
@@ -1803,6 +1926,14 @@ pub fn run() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_config,
+            connections::access_info,
+            connections::save_access,
+            connections::connect_access,
+            connections::disconnect_access,
+            connections::resolve_action,
+            review::review_files,
+            review::review_preview,
+            review::start_review,
             save_config,
             list_models,
             get_status,
@@ -1833,6 +1964,7 @@ pub fn run() {
             codemode_result,
             set_codemode_active,
             sandbox_available,
+            copilot_installed,
             set_plugin_veto,
             plugin_veto_result,
             list_mcp_servers,
@@ -1875,6 +2007,7 @@ pub fn run() {
                 engine::pty::shutdown();
             }
         });
+    Ok(())
 }
 #[cfg(test)]
 mod stash_tests {
@@ -1977,6 +2110,8 @@ mod worktree_tests {
             project: "p1".into(),
             model: String::new(),
             provider: String::new(),
+            route: None,
+            last_run: None,
             state: String::new(),
             managed_worktree: true,
             worktree_base: task.base,

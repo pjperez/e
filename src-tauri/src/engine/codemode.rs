@@ -15,12 +15,13 @@
 //! round-trips.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, LazyLock, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, OnceLock, Weak};
 use tauri::Emitter;
 
 use crate::engine::tools::{Tool, ToolContext, ToolResult};
+use super::dispatch::Run;
 
 /// How long one script may run, engine side. Generous on purpose: each tool
 /// call a script makes can legitimately wait minutes on a human approval, so
@@ -28,12 +29,48 @@ use crate::engine::tools::{Tool, ToolContext, ToolResult};
 pub const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 static HOST: OnceLock<tauri::AppHandle> = OnceLock::new();
-static PENDING: LazyLock<Mutex<HashMap<String, mpsc::Sender<(bool, String)>>>> =
+type Replies = HashMap<String, mpsc::Sender<(bool, String)>>;
+static PENDING: LazyLock<Mutex<Replies>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Run ids currently executing. `codemode_tool_call` is only honoured for one
 /// of these: without the check, anything that can reach the frontend could
 /// invoke gated tools at any time by quoting a made-up id.
-static RUNS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static RUNS: LazyLock<Mutex<HashMap<String, Script>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct Script {
+    owner: Weak<Run>,
+    active: usize,
+}
+
+struct ChildCall(String);
+
+impl Drop for ChildCall {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = RUNS.lock() {
+            if let Some(script) = runs.get_mut(&self.0) {
+                script.active -= 1;
+            }
+        }
+    }
+}
+
+pub fn claim(sid: &str, run: &Arc<Run>) -> Result<impl Drop, String> {
+    let mut runs = RUNS.lock().map_err(|_| "Cannot check script ownership.")?;
+    let script = runs.get_mut(sid).ok_or("The script has ended.")?;
+    if !Weak::ptr_eq(&script.owner, &Arc::downgrade(run)) || script.active >= 4 {
+        return Err("Script owner mismatch or too many simultaneous calls.".into());
+    }
+    script.active += 1;
+    Ok(ChildCall(sid.to_string()))
+}
+
+fn retire(sid: &str) {
+    let script = RUNS.lock().ok().and_then(|mut scripts| scripts.remove(sid));
+    // A timed out or unawaited call must not retain authority after its frame closes.
+    if let Some(run) = script.filter(|s| s.active != 0).and_then(|s| s.owner.upgrade()) {
+        run.cancelled.store(true, Ordering::SeqCst);
+    }
+}
 /// Set by the frontend once its codemode host is listening. Until then the
 /// tool refuses fast instead of blocking for the whole run timeout on an
 /// event nobody will answer.
@@ -54,8 +91,13 @@ pub fn hosted() -> bool {
 
 /// Whether `sid` is a codemode run in flight — the authorisation behind
 /// `codemode_tool_call`.
-pub fn run_active(sid: &str) -> bool {
-    RUNS.lock().map(|r| r.contains(sid)).unwrap_or(false)
+pub fn owner(sid: &str) -> Option<Arc<Run>> {
+    RUNS.lock().ok()?.get(sid)?.owner.upgrade()
+}
+
+#[cfg(test)]
+fn run_active(sid: &str) -> bool {
+    owner(sid).is_some()
 }
 
 fn next_id() -> String {
@@ -69,22 +111,24 @@ fn next_id() -> String {
 /// Ship one script to the frontend host and wait out its execution. The
 /// frontend answers via `codemode_result`; everything else (timeout, no host)
 /// is an error the model sees as the tool's result.
-fn request(session: &str, code: &str) -> Result<String, String> {
+fn request(run: Option<&Arc<Run>>, code: &str) -> Result<String, String> {
     let host = HOST.get().ok_or_else(|| {
         "codemode needs the desktop app: this process has no JavaScript runtime".to_string()
     })?;
     if !hosted() {
         return Err("codemode is not ready in this window".to_string());
     }
+    let run = run.ok_or("Codemode requires an active agent run.")?;
+    let session = &run.ctx.session;
     let sid = next_id();
     let (tx, rx) = mpsc::channel();
     if let Ok(mut p) = PENDING.lock() {
         p.insert(sid.clone(), tx);
     }
     if let Ok(mut r) = RUNS.lock() {
-        r.insert(sid.clone());
+        r.insert(sid.clone(), Script { owner: Arc::downgrade(run), active: 0 });
     }
-    let _ = host.emit(
+    let _ = host.emit_to("main",
         "e:codemode_run",
         json!({
             "sid": sid,
@@ -93,16 +137,24 @@ fn request(session: &str, code: &str) -> Result<String, String> {
             "timeoutMs": RUN_TIMEOUT.as_millis() as u64,
         }),
     );
-    let outcome = rx.recv_timeout(RUN_TIMEOUT);
-    if let Ok(mut r) = RUNS.lock() {
-        r.remove(&sid);
-    }
+    let deadline = std::time::Instant::now() + RUN_TIMEOUT;
+    let outcome = loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Err(mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline && run.check().is_ok() => continue,
+            answer => break answer,
+        }
+    };
+    retire(&sid);
     if let Ok(mut p) = PENDING.lock() {
         p.remove(&sid);
+    }
+    if outcome.is_err() {
+        let _ = host.emit_to("main", "e:codemode_close", json!({"sid":sid}));
     }
     match outcome {
         Ok((true, out)) => Ok(out),
         Ok((false, err)) => Err(err),
+        Err(_) if run.cancelled.load(Ordering::SeqCst) => Err("Stopped by user.".into()),
         Err(_) => Err(format!(
             "codemode script did not finish within {}s (tool calls waiting on approval count toward this)",
             RUN_TIMEOUT.as_secs()
@@ -114,22 +166,22 @@ fn request(session: &str, code: &str) -> Result<String, String> {
 /// A stale id (already timed out engine-side) resolves nothing, which is
 /// exactly what a late answer deserves.
 pub fn resolve(sid: &str, ok: bool, output: String) {
+    retire(sid);
     let tx = PENDING.lock().ok().and_then(|mut p| p.remove(sid));
     if let Some(tx) = tx {
         let _ = tx.send((ok, output));
     }
-    if let Ok(mut r) = RUNS.lock() {
-        r.remove(sid);
-    }
 }
 
-/// What the model is told about writing scripts. The callable names are not
-/// spelled out here on purpose: the model already sees every tool's schema in
-/// each request, and this text cannot go stale the moment a plugin or MCP
-/// server registers something new.
-const DESCRIPTION: &str = "Write a JavaScript program that runs harness-side and calls e's other tools directly, replacing a whole sequence of LLM round-trips with one. The script runs as the body of an async function: top-level await works. Every tool in this chat's tool list is callable as `await tools.<name>(args)` with the same name and arguments (use bracket access for names that are not identifiers, e.g. `tools[\"mcp-files-list\"]`); calls are async, may run concurrently via Promise.all, and reject on failure — a denied approval or a blocked call rejects with its reason. Use `text(value)` to append output for the model; console.log and friends are captured too. There is no filesystem, network, timers or imports: scripts act only through tools. Risky tools (powershell, write_file) still ask the user for approval mid-script. Prefer this whenever work is iterative: loops, retries, searching or filtering large outputs, cross-referencing several results — anything where only the distilled result belongs in the conversation.";
+const DESCRIPTION: &str = "Run JavaScript as an async function body. Use `await tools.<name>(args)` for offered tools. For included integrations, if available, JSON.parse the text from tools.e_find_tools({query}), then await tools.e_call_tool({handle,arguments}). Always await calls. Promise.all can run independent reads. Calls reject on failure or denial. Every child call is independently authorized, including powershell and writes. Never retry uncertain actions. Use text(value) to return a concise result; console output is captured. No direct filesystem, network, timers or imports.";
 
 pub struct CodeModeTool;
+pub fn execute(run: &Arc<Run>, args: Value) -> ToolResult {
+    let code = args.get("code").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        .ok_or("missing 'code'")?;
+    request(Some(run), code)
+}
+
 impl Tool for CodeModeTool {
     fn name(&self) -> &str {
         "codemode"
@@ -149,14 +201,14 @@ impl Tool for CodeModeTool {
             "required": ["code"]
         })
     }
-    fn run(&self, ctx: &ToolContext, args: Value) -> ToolResult {
+    fn run(&self, _ctx: &ToolContext, args: Value) -> ToolResult {
         let code = args
             .get("code")
             .and_then(|c| c.as_str())
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .ok_or_else(|| "missing 'code'".to_string())?;
-        request(&ctx.session, code)
+        request(None, code)
     }
 }
 
@@ -206,6 +258,28 @@ mod tests {
         // Resolving an unknown run is a no-op, not a panic.
         resolve("cm_nope", true, "late answer".into());
         assert!(!run_active("cm_nope"));
+    }
+
+    #[test]
+    fn a_script_only_authorizes_its_own_run_and_retires_unawaited_calls() {
+        use crate::engine::{agent::Config, integrations::{Access, Host}, route::Route, tools::ToolRegistry};
+        let host = Arc::new(Host::empty(true, std::path::PathBuf::new()));
+        let make = |session: &str| {
+            let cfg = Config::empty();
+            let access = Access::new(host.clone(), Route::default(), "", std::path::Path::new(""), &[]).unwrap();
+            Run::new(&cfg, session.to_owned(), Arc::new(ToolRegistry::new()), access, Arc::new(AtomicBool::new(false)))
+        };
+        let first = make("chat-a");
+        let other = make("chat-b");
+        let id = next_id();
+        RUNS.lock().unwrap().insert(id.clone(), Script { owner: Arc::downgrade(&first), active:0 });
+        assert!(claim(&id, &other).is_err());
+        let pending = claim(&id, &first).unwrap();
+        retire(&id);
+        assert!(first.check().is_err());
+        assert!(other.check().is_ok());
+        assert!(claim(&id, &first).is_err());
+        drop(pending);
     }
 
     #[test]

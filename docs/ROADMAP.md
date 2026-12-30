@@ -16,22 +16,23 @@ easier to follow or safer to trust don't earn their bytes.
   counter, and elapsed timer, pinned above the composer so tool cards never push
   it off-screen.
 - Streaming tokens and reasoning, with collapsible thinking panels.
-- Collapsible tool cards with status rails, and `+`/`−` colouring for diffs.
+- Keyboard-accessible tool details with status labels and `+`/`−` colouring for diffs.
 - Run summary card: steps and tool calls, or the failure.
-- Live token and cost counters, budgeted against the current model's context
-  window.
+- On-demand token and reported-cost counters. A warning appears before older
+  messages may need summarizing.
 
 **Control — you can steer it**
 
 - Approval gates: `powershell` and `write_file` pause the run for an inline
-  Approve/Deny, unless YOLO mode is on.
+  **Allow once** or **Deny**, unless a sandbox or auto-approval is on.
 - Sandbox mode: run commands inside Microsoft Execution Containers — writes
   fenced to the workspace, secrets denied, optional per-project network
   rules in `.e/policy.json` — replacing the approval prompt with the fence.
 - Stop at any point, mid-stream, without losing what was already produced.
-- Revert: restore the workspace to its pre-run state from the summary card.
+- Discard unstaged edits to tracked files after reviewing a Windows confirmation.
+  This is not a per-run undo.
 - Slash commands and `@file` references in the composer.
-- Per-chat model selection, reasoning effort, and context-window overrides.
+- Per-chat model selection with connection-specific reasoning effort.
 
 **Continuity — the work persists**
 
@@ -60,6 +61,22 @@ easier to follow or safer to trust don't earn their bytes.
 - `e-rpc`: the same engine headless over JSONL, embeddable in editors and
   scripts.
 
+## Windows integration preview
+
+The working tree includes strict chat routes, local crash recovery, stateless
+Responses, per-run tool discovery, included service adapters and read-only
+second opinions. The Copilot SDK and Windows sign-in components install
+separately. Private service use requires a protected restart, an explicit
+project grant and sign-in. See [the integration guide](EXTENDING.md#included-agent-integrations).
+Connections, global agent tools and project access each have their own page.
+Starting a new chat keeps existing history and per-chat drafts intact.
+
+Before promoting the preview, exercise the actual SDK runtime, WAM sign-in,
+service schemas and recovery in an approved non-production tenant on native
+x64 and Arm64. Measure cold and warm desktop start, idle working set and
+the signed installer on both. Clean Windows verification is a pinned CI job,
+not a remote desktop. Interactive cloud machines remain outside this preview.
+
 ## Planned
 
 **Streaming tool output.** Long `powershell` runs currently show a spinner until they
@@ -71,27 +88,21 @@ card with per-step status, so the trajectory is visible before it executes
 rather than one call at a time.
 
 **Per-run cost in the summary.** The summary card reports steps and tool calls;
-tokens and cost are only in the status bar as running totals. They belong on the
+tokens and cost are only in **Context** as running totals. They belong on the
 card too.
 
-**Reduced motion.** Several looping animations ignore
-`prefers-reduced-motion`. They should stop when it is set.
-
-**Keyboard navigation through the transcript.** Focus rings and composer
-shortcuts exist, but there is no `Tab`/`Space` traversal of turns and tool
-cards.
+**Keyboard navigation through the transcript.** Add turn-by-turn shortcuts
+alongside keyboard access to tool details and copy actions.
 
 **Richer diff rendering.** Diffs get `+`/`−` colouring today; syntax
 highlighting inside the hunks would make review far faster.
-
-**Settings organisation.** Provider fields are still a flat list with one
-collapsible section. It wants real grouping as the number of providers grows.
 
 ## Non-goals
 
 - **Electron or a UI framework.** The native WebView and a small hand-written
   renderer are the identity, not a limitation to grow out of.
-- **Cloud sync or accounts.** Everything stays on the machine.
+- **An e account, cloud sync, run capsules or Blob uploads.** State stays local.
+  Explicit model requests and scoped service operations still contact their recipients.
 - **A second SDK language.** The `Tool` trait is the only Rust surface; plugins
   are folders.
 - **Replacing the terminal.** `e` complements it by making one specific loop

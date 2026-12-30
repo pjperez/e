@@ -192,6 +192,7 @@ pub enum Status {
 
 pub struct Job {
     pub id: String,
+    owner: String,
     pub command: String,
     pub cwd: PathBuf,
     pub pid: u32,
@@ -336,6 +337,10 @@ pub(crate) fn drain(handles: Vec<std::thread::JoinHandle<()>>, budget: Duration)
 /// forever on a pipe nobody writes. stdout and stderr are merged into one
 /// capture in print order, which is what "show me the progress" wants.
 pub fn start(cwd: &Path, command: &str) -> Result<String, String> {
+    start_for("", cwd, command)
+}
+
+pub fn start_for(owner: &str, cwd: &Path, command: &str) -> Result<String, String> {
     {
         let mut map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
         // Prune to one below the limit so a finished job always makes room.
@@ -366,6 +371,7 @@ pub fn start(cwd: &Path, command: &str) -> Result<String, String> {
     let cap: Arc<Mutex<Capture>> = Arc::new(Mutex::new(Capture::new()));
     let job = Arc::new(Job {
         id: id.clone(),
+        owner: owner.to_string(),
         command: command.to_string(),
         cwd: cwd.to_path_buf(),
         pid,
@@ -414,6 +420,10 @@ pub fn start(cwd: &Path, command: &str) -> Result<String, String> {
 /// on `wait`, because the handle is shared with `kill` — a blocking wait here
 /// would hold the lock the killer needs.
 pub fn start_contained(cwd: &Path, command: &str) -> Result<String, String> {
+    start_contained_for("", cwd, command)
+}
+
+pub fn start_contained_for(owner: &str, cwd: &Path, command: &str) -> Result<String, String> {
     {
         let mut map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
         prune_locked(&mut map, MAX_JOBS - 1, RETAIN_FINISHED);
@@ -443,6 +453,7 @@ pub fn start_contained(cwd: &Path, command: &str) -> Result<String, String> {
     let cap: Arc<Mutex<Capture>> = Arc::new(Mutex::new(Capture::new()));
     let job = Arc::new(Job {
         id: id.clone(),
+        owner: owner.to_string(),
         command: command.to_string(),
         cwd: cwd.to_path_buf(),
         pid,
@@ -505,9 +516,13 @@ pub fn start_contained(cwd: &Path, command: &str) -> Result<String, String> {
 /// Poll a job: block up to `wait` for new output or exit, then report
 /// status plus everything printed since the previous poll.
 pub fn poll(id: &str, wait: Duration) -> Result<String, String> {
+    poll_for("", id, wait)
+}
+
+pub fn poll_for(owner: &str, id: &str, wait: Duration) -> Result<String, String> {
     let job = {
         let map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
-        map.get(id).cloned().ok_or_else(|| {
+        map.get(id).filter(|j| j.owner == owner).cloned().ok_or_else(|| {
             format!(
                 "no such background job: {id}. Only ids that powershell background:true returned are valid, and finished jobs are forgotten after an hour."
             )
@@ -548,19 +563,33 @@ fn stop_process(job: &Job) {
 /// Kill a job's whole process tree and mark it killed, so the next poll says
 /// so rather than presenting taskkill's exit code as the command's own.
 pub fn kill(id: &str) -> Result<String, String> {
+    kill_for("", id)
+}
+
+pub fn kill_for(owner: &str, id: &str) -> Result<String, String> {
     let job = {
         let map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
-        map.get(id).cloned().ok_or_else(|| format!("no such background job: {id}"))?
+        map.get(id).filter(|j| j.owner == owner).cloned().ok_or_else(|| format!("no such background job: {id}"))?
     };
     if job.done() {
         return Ok(format!("[job {id}] already exited; nothing to kill"));
     }
-    job.killed.store(true, Ordering::SeqCst);
+    if job.killed.swap(true, Ordering::SeqCst) {
+        return Ok(format!("[job {id}] kill already requested"));
+    }
     stop_process(&job);
     Ok(format!(
         "[job {id}] kill signalled (process tree terminated, pid {pid}); poll to see its last output",
         pid = job.pid
     ))
+}
+
+pub fn stop_session(owner: &str) {
+    let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner()).values()
+        .filter(|j| j.owner == owner).cloned().collect::<Vec<_>>();
+    for job in jobs {
+        if !job.done() && !job.killed.swap(true, Ordering::SeqCst) { stop_process(&job); }
+    }
 }
 
 /// Kill and forget every job. Called on app exit: a detached deploy outliving
@@ -576,7 +605,7 @@ pub fn shutdown_all() {
         map.drain().map(|(_, j)| j).collect()
     };
     for j in jobs {
-        if !j.done() {
+        if !j.done() && !j.killed.swap(true, Ordering::SeqCst) {
             stop_process(&j);
         }
     }
@@ -726,6 +755,7 @@ mod tests {
     fn done_job(id: &str, finished_ago: Duration) -> Arc<Job> {
         Arc::new(Job {
             id: id.into(),
+            owner: String::new(),
             command: "echo".into(),
             cwd: tmp(),
             pid: 1,
@@ -746,6 +776,7 @@ mod tests {
             "live".into(),
             Arc::new(Job {
                 id: "live".into(),
+                owner: String::new(),
                 command: "echo".into(),
                 cwd: tmp(),
                 pid: 1,

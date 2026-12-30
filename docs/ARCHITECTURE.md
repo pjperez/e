@@ -1,25 +1,80 @@
 # Architecture
 
-`e` is a thin Rust kernel with open edges. The core owns the agent loop, the
-provider client, the built-in tools, sessions, and the event bus — and stays
-small on purpose. Everything else plugs into the sides, and most of it never
-touches Rust.
+`e` is a Windows x64 and Arm64 app. Its Rust host owns routes, workspaces,
+permissions, tools, local session records and events. The selected engine
+owns the agent loop. No cloud service or background daemon is required.
 
 ```
-                         e core (Rust)
-   agent loop · provider · built-in tools · sessions · event bus · commands
-                              │
-                   Tauri commands + events
-                              ▼
-                    WebView (TypeScript)
-                  UI + plugin host + commands
+       Desktop (Tauri/WebView2)             e-rpc (JSONL)
+                         \                  /
+                    per-chat route and run
+                     /                    \
+       Native Chat / Responses       Optional Copilot SDK
+                     \                    /
+                    Rust tool dispatcher
+             local tools | included adapters | trusted extensions
 ```
 
-Four extension surfaces sit around that core:
+## Engines and data boundaries
+
+`engine/route.rs` resolves a chat's exact provider, connection revision,
+endpoint, model and protocol. Catalog fallback is for choosing defaults, not
+for sending, resuming or compacting an existing chat. Changing a destination
+requires a new chat. A protected chat additionally pins its grant. A fork
+cannot discard that constraint.
+
+`engine/provider.rs` keeps the native streaming loop. Responses uses ordered
+local replay items, including opaque provider-specific state, without remote
+conversation IDs. `engine/copilot.rs` instead runs a versioned, optional
+Windows companion over stdio. The SDK owns continuation, inference and the
+loop; tool callbacks return to `e`. The SDK is not treated as a model URL.
+See the [component contract](../src-tauri/copilot/README.md).
+
+`engine/dispatch.rs` binds tool calls to a run, its cancellation flag and its
+workspace. Both engines and each nested script call use that boundary.
+`engine/integrations/` contains first-party descriptors, per-run discovery
+handles, HTTP MCP, scoped service clients and local receipts. A workspace
+manifest cannot declare itself an included adapter. Native cloud consent is
+separate from the WebView's local approval events and has no headless default.
+
+Each turn, compaction and pending sign-in registers its project and exact
+model route before it starts. Moving or closing a project stops its work;
+replacing a grant stops only work bound to that grant. Saving settings checks
+each pinned route, not the model picker default. Local tools check the run's
+Stop flag, so editing another connection or reloading extensions cannot
+interrupt an unrelated file write.
+
+Protected mode is decided at process start, before extension loading. It
+does not try to undo already-executed JavaScript. No user JS, external MCP,
+terminal or shell runs in that profile. A user binds one project and canonical
+root to a selected model recipient. Only approved result projections enter the
+conversation. The application does not provide machine-wide data loss
+prevention: other software, ordinary trusted plugins and the selected service
+operate under their own permissions and retention policies.
+
+## Local durability
+
+`engine/persistence.rs` stages and flushes a sibling file before replacing
+the original. The session store holds a writer lock and compares validated
+record revisions before saving. A failed or incomplete index load must stop
+startup before orphan cleanup. An interrupted turn is never automatically
+resent. The previous validated record can be recovered from `.bak` with
+the app closed. Credential migration does not back up plaintext keys.
+
+Before an approved service mutation, a project-scoped journal records
+dispatch intent. A missing acknowledgement leaves a hold on new mutations.
+Checking the external system and marking a receipt reviewed releases the
+hold; it does not replay the request or assert success. Remote verification
+never uploads a checkout, and discarding unstaged local edits has no remote effect.
+
+## Extension surfaces
+
+The existing extension types remain available for ordinary local chats:
 
 | surface | lives in | reaches the agent as |
 |---------|----------|----------------------|
 | **Tools** | `engine/tools.rs` (Rust) | a registry entry |
+| **Included integrations** | `engine/integrations/` (Rust) | a filtered search and call pair |
 | **Plugins** | `~/.e/plugins/`, `<project>/.e/plugins/` (TypeScript) | a proxied registry entry |
 | **Skills** | `~/.e/skills/`, `~/.agents/skills/`, `<project>/.e/skills/` | prompt text, on demand |
 | **MCP servers** | `~/.e/mcp.json` (external processes) | merged registry entries |
@@ -188,9 +243,9 @@ an `mcp.json`, so the cost of not using MCP is zero.
 
 The `e-rpc` binary runs the same engine with no GUI, speaking JSONL over stdio —
 one JSON command per line in, events and responses out. That makes `e` embeddable
-in editors, scripts, and other agents. MCP servers start before the first command
-is answered, so a headless run has the same tools the GUI does; plugins are the
-exception, since their modules need the WebView. See
+in editors, scripts, and other agents. Configured stdio servers start only in ordinary
+mode. Desktop grants, native confirmations, Codemode and JavaScript plugins
+are not inherited over stdio. See
 [EXTENDING.md](EXTENDING.md#headless).
 
 ## Security

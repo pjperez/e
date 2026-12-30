@@ -3,6 +3,8 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+mod responses;
+
 /// How many times a throttled or overloaded request is retried before the
 /// failure is surfaced. Retrying is only ever attempted *before* the first
 /// token has been streamed, so a retry can never duplicate visible output.
@@ -69,6 +71,39 @@ async fn guarded<F: std::future::Future>(fut: F, cancelled: &AtomicBool) -> Guar
     }
 }
 
+async fn next_chunk<S, B>(stream: &mut S, cancelled: &AtomicBool) -> Result<Option<B>, String>
+where
+    S: futures_util::Stream<Item = reqwest::Result<B>> + Unpin,
+{
+    use futures_util::StreamExt;
+
+    match guarded(stream.next(), cancelled).await {
+        Guarded::Ready(item) => item.transpose().map_err(|_| "provider stream interrupted".into()),
+        Guarded::Cancelled => Ok(None),
+        Guarded::Stalled => Err(format!(
+            "provider stopped responding after {}s",
+            STALL_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+fn empty_completion() -> Completion {
+    Completion {
+        text: String::new(),
+        tool_calls: vec![],
+        usage: (0, 0),
+        cost: None,
+        reasoning: String::new(),
+        response_items: vec![],
+    }
+}
+
+fn reported_cost(usage: &Value) -> Option<f64> {
+    usage["cost"]
+        .as_f64()
+        .or_else(|| Some(usage["input_cost"].as_f64()? + usage["output_cost"].as_f64()?))
+}
+
 /// A throttled attempt that is about to be slept off, reported so the UI can
 /// say what is happening and how long the wait is instead of freezing on
 /// "thinking…".
@@ -86,15 +121,15 @@ pub struct RetryNotice {
     pub reason: String,
 }
 
-/// A generic OpenAI-compatible chat provider (streaming, with tool calling).
-/// Works with OpenAI and any gateway/local server exposing the
-/// `/chat/completions` contract (Ollama, LM Studio, vLLM, Together, ...).
+/// A streaming OpenAI-compatible provider, defaulting to Chat Completions.
 #[derive(Clone)]
 pub struct ChatProvider {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub temperature: f64,
+    /// Explicitly selected for a supporting route. Never switch protocols on error.
+    pub responses: bool,
     /// Reasoning level to ask for. `None` leaves the field out of the request
     /// entirely, so providers that don't take one are never sent it.
     pub reasoning_effort: Option<String>,
@@ -102,7 +137,7 @@ pub struct ChatProvider {
     /// gateway can group a chat's requests together. A stable-per-process
     /// default covers callers that have no chat of their own.
     pub session: String,
-    pub client: reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl ChatProvider {
@@ -134,15 +169,22 @@ impl ChatProvider {
         reasoning_effort: Option<String>,
         session: String,
     ) -> Self {
+        let local = reqwest::Url::parse(&base_url).is_ok_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")));
+        let client = reqwest::Client::builder();
+        let client = if local { client.no_proxy() } else { client };
         ChatProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             model,
             temperature,
+            responses: false,
             reasoning_effort: reasoning_effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()),
             session,
-            client: reqwest::Client::builder()
+            client: client
                 .connect_timeout(std::time::Duration::from_secs(30))
+                // A 307/308 can forward the whole conversation, even from a
+                // loopback endpoint. Only the configured route may receive it.
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent(crate::engine::identity::agent())
                 // Half-open pooled connections outlive the provider's NAT entry
                 // and resurface as "error sending request" on the next turn of
@@ -156,7 +198,8 @@ impl ChatProvider {
     }
 
     fn url(&self) -> String {
-        format!("{}/chat/completions", self.base_url)
+        let endpoint = if self.responses { "responses" } else { "chat/completions" };
+        format!("{}/{endpoint}", self.base_url)
     }
 
     fn to_openai(&self, msgs: &[Msg], tools: &[Value]) -> Value {
@@ -202,7 +245,7 @@ impl ChatProvider {
                         match p {
                             Part::Text(t) => text.push_str(t),
                             Part::ImageData(_) => {}
-                            Part::Reasoning(_) => {}
+                            Part::Reasoning(_) | Part::ResponseItem(_) => {}
                             Part::ToolCall(tc) => {
                                 tcs.push(json!({
                                     "id": tc.id,
@@ -281,10 +324,8 @@ impl ChatProvider {
         G: Fn(&str) + Send + Sync,
         H: Fn(&RetryNotice) + Send + Sync,
     {
-        use futures_util::StreamExt;
-
         if cancelled.load(Ordering::SeqCst) {
-            return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() });
+            return Ok(empty_completion());
         }
 
         // A fresh install has no provider. Say so plainly — the alternative is
@@ -294,7 +335,11 @@ impl ChatProvider {
             return Err("no provider configured".to_string());
         }
 
-        let body = self.to_openai(msgs, tools);
+        let body = if self.responses {
+            responses::request(self, msgs, tools)?
+        } else {
+            self.to_openai(msgs, tools)
+        };
         let max_attempts = MAX_RETRIES + 1;
         let mut attempt: u32 = 0;
 
@@ -314,9 +359,7 @@ impl ChatProvider {
 
             let resp = match guarded(req.json(&body).send(), cancelled).await {
                 Guarded::Ready(r) => r,
-                Guarded::Cancelled => {
-                    return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() })
-                }
+                Guarded::Cancelled => return Ok(empty_completion()),
                 Guarded::Stalled => {
                     return Err(format!(
                         "provider did not respond within {}s",
@@ -332,9 +375,10 @@ impl ChatProvider {
             // blip must not kill a turn that has been running for minutes.
             let resp = match resp {
                 Ok(r) => r,
-                Err(e) => {
+                Err(e) if e.is_builder() => return Err("invalid provider request".into()),
+                Err(_) => {
                     if attempt >= max_attempts {
-                        return Err(format!("request failed after {attempt} attempts: {e}"));
+                        return Err(format!("provider connection failed after {attempt} attempts"));
                     }
                     let delay = backoff_delay(attempt);
                     on_retry(&RetryNotice {
@@ -345,7 +389,7 @@ impl ChatProvider {
                         reason: "connection error".into(),
                     });
                     if !sleep_cancellable(delay, cancelled).await {
-                        return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() });
+                        return Ok(empty_completion());
                     }
                     continue;
                 }
@@ -356,7 +400,9 @@ impl ChatProvider {
             }
 
             let asked = retry_after(resp.headers());
-            let text = resp.text().await.unwrap_or_default();
+            // Errors become transcript entries. Never echo a body, Location
+            // header, or reqwest error (which can include the private URL).
+            drop(resp);
             let code = status.as_u16();
             let fail = || {
                 let retried = attempt - 1;
@@ -365,7 +411,13 @@ impl ChatProvider {
                 } else {
                     String::new()
                 };
-                Err(format!("provider returned {status}{note}: {}", truncate(&text, 400)))
+                let hint = match code {
+                    300..=399 => ": redirects are disabled; configure the final endpoint",
+                    401 | 403 => ": check provider credentials and access",
+                    429 => ": rate limited; slow down and retry later",
+                    _ => "",
+                };
+                Err(format!("provider returned {status}{note}{hint}"))
             };
 
             // 429 is the throttle; 5xx is the same class of transient failure
@@ -391,11 +443,15 @@ impl ChatProvider {
             });
 
             if !sleep_cancellable(delay, cancelled).await {
-                return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() });
+                return Ok(empty_completion());
             }
         };
 
         let mut stream = resp.bytes_stream();
+        if self.responses {
+            return responses::read(&mut stream, &body, on_delta, on_reasoning, cancelled).await;
+        }
+
         let mut buf: Vec<u8> = Vec::new();
         let mut text_out = String::new();
         let mut reasoning_out = String::new();
@@ -405,34 +461,36 @@ impl ChatProvider {
         let mut tc_tmp: std::collections::HashMap<usize, (Option<String>, Option<String>, String)> =
             std::collections::HashMap::new();
 
-        while let Some(chunk) = match guarded(stream.next(), cancelled).await {
-            Guarded::Ready(item) => item,
-            // Stop pressed mid-response: keep whatever has already been shown.
-            Guarded::Cancelled => None,
-            // The provider is holding the connection open but has stopped
-            // sending. Surfacing this beats streaming half an answer forever.
-            Guarded::Stalled => {
-                return Err(format!(
-                    "provider stopped responding after {}s",
-                    STALL_TIMEOUT.as_secs()
-                ))
-            }
-        } {
-            let chunk = chunk.map_err(|e| format!("stream error: {e}"))?;
+        let mut complete = false;
+        'events: while let Some(chunk) = next_chunk(&mut stream, cancelled).await? {
             buf.extend_from_slice(&chunk);
+            if buf.len() > 8 * 1024 * 1024 { return Err("Provider event is too large.".into()); }
             loop {
-                let end = buf.windows(2).position(|w| w == b"\n\n");
+                let end = buf.iter().position(|b| *b == b'\n');
                 let Some(pos) = end else { break };
-                let line: Vec<u8> = buf.drain(..pos + 2).collect();
+                let line: Vec<u8> = buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line).to_string();
                 for l in line.lines() {
                     let l = l.trim();
                     if !l.starts_with("data:") { continue; }
                     let data = l[5..].trim();
-                    if data == "[DONE]" { continue; }
-                    let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                    if data == "[DONE]" { complete = true; break 'events; }
+                    let v: Value = serde_json::from_str(data).map_err(|_| "Invalid provider event.")?;
+                    if !v["error"].is_null() { return Err("Provider reported an error in the stream.".into()); }
+                    // Some providers report usage on a final event with no choices.
+                    if let Some(u) = v.get("usage") {
+                        usage_in = u["prompt_tokens"].as_u64().unwrap_or(usage_in);
+                        usage_out = u["completion_tokens"].as_u64().unwrap_or(usage_out);
+                        cost = cost.or_else(|| reported_cost(u));
+                    }
                     let Some(choices) = v.get("choices").and_then(|c| c.as_array()) else { continue };
                     let Some(choice) = choices.first() else { continue };
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        if matches!(reason, "length" | "content_filter" | "error") {
+                            return Err("Provider ended the turn before completion.".into());
+                        }
+                        complete = true;
+                    }
                     let Some(delta) = choice.get("delta") else { continue };
                     if let Some(r) = delta
                         .get("reasoning")
@@ -445,21 +503,6 @@ impl ChatProvider {
                     if let Some(t) = delta.get("content").and_then(|c| c.as_str()) {
                         text_out.push_str(t);
                         on_delta(t);
-                    }
-                    if let Some(u) = v.get("usage") {
-                        usage_in = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(usage_in);
-                        usage_out = u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(usage_out);
-                        // Learn cost from the provider when it reports pricing.
-                        if cost.is_none() {
-                            if let Some(c) = u.get("cost").and_then(|x| x.as_f64()) {
-                                cost = Some(c);
-                            } else if let (Some(a), Some(b)) = (
-                                u.get("input_cost").and_then(|x| x.as_f64()),
-                                u.get("output_cost").and_then(|x| x.as_f64()),
-                            ) {
-                                cost = Some(a + b);
-                            }
-                        }
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                         for tc in tcs {
@@ -476,18 +519,30 @@ impl ChatProvider {
             }
         }
 
+        if !cancelled.load(Ordering::SeqCst) && !complete {
+            return Err("Provider stream ended without a completion signal.".into());
+        }
+        if cancelled.load(Ordering::SeqCst) { tc_tmp.clear(); }
         let mut tool_calls = Vec::new();
         let mut indices: Vec<usize> = tc_tmp.keys().cloned().collect();
         indices.sort_unstable();
         for i in indices {
             if let Some((id, name, args)) = tc_tmp.remove(&i) {
-                let id = id.unwrap_or_else(|| format!("call_{}", i));
-                let name = name.unwrap_or_default();
-                let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+                let id = id.unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
+                let name = name.filter(|name| !name.is_empty()).ok_or("Missing tool name.")?;
+                let parsed: Value = serde_json::from_str(&args).map_err(|_| "Invalid tool arguments.")?;
+                if !parsed.is_object() { return Err("Tool arguments must be an object.".into()); }
                 tool_calls.push(ToolCall { id, name, arguments: parsed });
             }
         }
-        Ok(Completion { text: text_out, tool_calls, usage: (usage_in, usage_out), cost, reasoning: reasoning_out })
+        Ok(Completion {
+            text: text_out,
+            tool_calls,
+            usage: (usage_in, usage_out),
+            cost,
+            reasoning: reasoning_out,
+            response_items: vec![],
+        })
     }
 }
 
@@ -546,18 +601,6 @@ async fn sleep_cancellable(d: Duration, cancelled: &AtomicBool) -> bool {
         }
         tokio::time::sleep(left.min(Duration::from_millis(100))).await;
     }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_string();
-    }
-    // Never slice mid-codepoint: walk back to the nearest char boundary.
-    let mut end = n;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
 }
 
 // ---------- what a provider says about its own models ----------

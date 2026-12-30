@@ -2,6 +2,9 @@
 import { renderMarkdown } from "./markdown";
 import { attachTurnCopy, decorateCodeBlocks, wireCopy } from "./copy";
 import { bootCodemode } from "./codemode";
+import { projectSetupStep, renderConnections, type SetupStep } from "./connections";
+import { configuredProviders, connectionChoices, connectionEditor } from "./providerEditor";
+import { reviewChanges } from "./review";
 import * as api from "./api";
 import type { Config, ProviderItem } from "./api";
 
@@ -11,7 +14,15 @@ const input = document.getElementById("input") as HTMLTextAreaElement;
 const sendBtn = document.getElementById("send") as HTMLButtonElement;
 const statusWrap = document.getElementById("status") as HTMLElement;
 const statusText = document.getElementById("status-text") as HTMLElement;
-const modelPill = document.getElementById("model-pill") as HTMLElement;
+const modelPill = document.getElementById("model-pill") as HTMLButtonElement;
+const composer = document.getElementById("composer-wrap")!;
+const messageBox = document.getElementById("composer")!;
+const composerControls = document.getElementById("composer-controls")!;
+const effortControl = document.getElementById("effort-control")!;
+const effortSelect = document.getElementById("reasoning-effort") as HTMLSelectElement;
+const composerHint = document.getElementById("composer-hint")!;
+const waitingChat = document.getElementById("waiting-chat") as HTMLButtonElement;
+const sideToggle = document.getElementById("mark") as HTMLButtonElement;
 const chatTitle = document.getElementById("chat-title") as HTMLElement;
 const activity = document.getElementById("activity") as HTMLElement;
 const actText = document.getElementById("act-text") as HTMLElement;
@@ -32,29 +43,40 @@ themeBtn.addEventListener("click", () => {
 });
 
 // ---------- status bar ----------
-const sbWs = document.getElementById("sb-ws") as HTMLElement;
-const sbProv = document.getElementById("sb-prov") as HTMLElement;
-const sbModel = document.getElementById("sb-model") as HTMLElement;
+const sbWs = document.getElementById("sb-ws") as HTMLButtonElement;
+const usage = document.getElementById("sb-usage") as HTMLButtonElement;
+const usageDetails = document.getElementById("usage-details")!;
+const contextValue = document.getElementById("context-value")!;
+const contextMeter = document.getElementById("context-meter") as HTMLMeterElement;
+const contextDescription = document.getElementById("context-description")!;
+const contextSource = document.getElementById("context-source")!;
+const usageTotals = document.getElementById("usage-totals")!;
 const sbArrows = document.getElementById("sb-arrows") as HTMLElement;
 const sbCtx = document.getElementById("sb-context") as HTMLElement;
 const sbCost = document.getElementById("sb-cost") as HTMLElement;
-const sbYolo = document.getElementById("sb-yolo") as HTMLElement;
-const sbSandbox = document.getElementById("sb-sandbox") as HTMLElement;
-const actSteer = document.getElementById("act-steer") as HTMLButtonElement;
+const permissions = document.getElementById("sb-permissions") as HTMLButtonElement;
 
-function hostOf(u: string): string { try { return new URL(u).host; } catch { return u; } }
+let protectedHost = false;
+let autoApprove = false;
+let sandboxOn = false;
+let checkingSandbox = false;
+let modelSync = 0;
+let restartNeeded = false;
+let setupStep: SetupStep | undefined;
+let checkNumber = 0;
 
-/// YOLO disables the approval prompt for powershell/write_file, so it gets a
-/// permanent badge rather than living only in the settings modal.
-function setYoloIndicator(on: boolean): void {
-  sbYolo.hidden = !on;
+function updatePermissions(): void {
+  const route = activeChat()?.route;
+  const local = selectedChoice()?.kind === "local";
+  const readOnly = !!route?.review || protectedHost || local;
+  permissions.textContent = route?.review ? "Read-only review" : local ? "Read only"
+    : protectedHost ? "Protected" : checkingSandbox ? "Checking sandbox…" : sandboxOn ? "Windows sandbox" : autoApprove ? "Auto-approve" : "Ask before changes";
+  if (restartNeeded) permissions.textContent += " · Restart pending";
+  permissions.classList.toggle("caution", !readOnly && (sandboxOn || autoApprove));
+  permissions.title = protectedHost ? "Project access · Local tools are read only" : "Run settings";
 }
 
-/// Sandbox swaps that approval prompt for the MXC container boundary — same
-/// standing risk signal, same permanent badge.
-function setSandboxIndicator(on: boolean): void {
-  sbSandbox.hidden = !on;
-}
+permissions.onclick = () => void openSettings(protectedHost ? "access" : "run");
 
 // ---------- per-chat run state ----------
 // Everything about "is something happening" is scoped to a chat id. These used
@@ -62,11 +84,17 @@ function setSandboxIndicator(on: boolean): void {
 // spinner, timer, token counters and queued message into the new one — leaving
 // the new chat stuck in a fake busy state.
 type Approval = { id: string; tool: string; preview: string };
+type Attachment = { url: string; name: string; reading?: FileReader };
+type Outgoing = { text: string; images: Attachment[]; target: api.Destination };
 type WorktreeProgress = { phase: "preparing" | "error"; message: string };
 type ChatUI = {
   running: boolean;
-  /** Message typed while this chat was busy; sent to *this* chat when it frees up. */
-  queued: string;
+  localAction?: boolean;
+  reviewCurrent?: boolean | null;
+  draft: string;
+  draftTarget?: api.Destination;
+  images: Attachment[];
+  queued: Outgoing | null;
   startedAt: number;
   activityText: string;
   activityStep: string;
@@ -83,6 +111,7 @@ type ChatUI = {
    * and every step and so grows far faster than the context does.
    */
   ctxIn: number;
+  contextEstimate?: number;
   money: number;
   costKnown: boolean;
   approval: Approval | null;
@@ -115,7 +144,7 @@ function ui(sid: string): ChatUI {
   let s = chatUI.get(sid);
   if (!s) {
     s = {
-      running: false, queued: "", startedAt: 0, activityText: "", activityStep: "",
+      running: false, draft: "", images: [], queued: null, startedAt: 0, activityText: "", activityStep: "",
       liveText: "", liveReason: "",
       baseIn: 0, baseOut: 0, liveIn: 0, liveOut: 0, ctxIn: 0, money: 0, costKnown: false,
       approval: null, errored: false, sending: false, stopping: false, compacting: false,
@@ -153,41 +182,53 @@ async function refreshCtxWindow(sid: string): Promise<number> {
 
 /** Compact once the live context passes this share of the window. */
 const COMPACT_AT = 0.85;
-
-function fmtTokens(n: number): string {
-  // A round million reads as "1M", not "1.0M".
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
-  if (n >= 1_000) return Math.round(n / 1_000) + "k";
-  return String(n);
-}
+const shortTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
 function sbUpdate(): void {
   const s = cur();
-  const win = winOf(currentSession);
-  const inT = Math.round(s.baseIn + s.liveIn);
-  const outT = Math.round(s.baseOut + s.liveOut);
+  const model = selectedChoice();
+  const copilot = !!model?.kind.startsWith("copilot");
+  const win = model?.context_window || winOf(currentSession);
+  const known = !!model?.window_known;
+  const managed = copilot && !known;
   // Context usage is the live window (last prompt + what we're about to add),
   // never the lifetime token total.
-  const ctx = Math.round(s.ctxIn + s.liveIn);
-  const pct = win > 0 ? Math.min(100, (ctx * 100) / win) : 0;
-  sbArrows.textContent = "↑" + inT.toLocaleString() + " ↓" + outT.toLocaleString();
-  sbCtx.textContent = s.compacting
-    ? "compacting…"
-    : "CH " + fmtTokens(ctx) + "/" + fmtTokens(win) + " · " + pct.toFixed(1) + "%";
-  // Landing over the line by switching model is a state worth showing rather
-  // than acting on, so the user can switch back before any history is lost.
-  const over = !s.compacting && win > 0 && ctx >= win * COMPACT_AT;
+  const ctx = Math.round((s.contextEstimate ?? s.ctxIn) + s.liveIn);
+  const estimated = ctx > 0 && (s.contextEstimate !== undefined || s.liveIn > 0);
+  const used = `${estimated ? "≈" : ""}${shortTokens.format(ctx)}`;
+  const percent = win > 0 ? 100 * ctx / win : 0;
+  const over = !!model && !s.compacting && !copilot && s.ctxIn + s.liveIn >= win * COMPACT_AT && !activeChat()?.route?.review;
+  usage.hidden = !model && !(s.baseIn || s.baseOut || s.costKnown);
+  contextMeter.hidden = managed || !model;
+  contextMeter.value = Math.min(100, percent);
+  usage.classList.toggle("over", over);
+  contextValue.textContent = !model ? "Unavailable" : managed ? "Managed by Copilot"
+    : `${used} / ${shortTokens.format(win)}${known ? "" : " default"}`;
+  const counts = !model ? "This model is unavailable." : managed ? "Copilot manages the context window and does not report a limit."
+    : `${estimated ? "About " : ""}${ctx.toLocaleString()} of ${win.toLocaleString()} tokens used (${percent.toFixed(1)}%).`;
+  usage.setAttribute("aria-label", `Context window: ${counts} Show usage details`);
+  if (usageDetails.matches(":popover-open")) {
+    const inT = Math.round(s.baseIn + s.liveIn);
+    const outT = Math.round(s.baseOut + s.liveOut);
+    contextDescription.textContent = counts;
+    contextSource.textContent = managed || !model ? "" : !known ? "The service didn’t report a limit. This is e’s default budget."
+      : "The window tracks the latest prompt, not the total for the whole chat.";
+    usageTotals.hidden = !(inT || outT || s.costKnown);
+    const approx = s.liveIn || s.liveOut ? "Estimated: " : "";
+    sbArrows.textContent = `${approx}${inT.toLocaleString()} tokens sent · ${outT.toLocaleString()} received`;
+    sbCost.textContent = s.costKnown ? `Reported cost: $${s.money.toFixed(3)}` : "Cost not reported";
+  }
   sbCtx.classList.toggle("over", over);
-  sbCtx.title = over ? "Over the compaction threshold — history is summarised on your next message" : "";
-  sbCost.textContent = s.costKnown ? "$" + s.money.toFixed(3) : "$-";
+  sbCtx.textContent = s.compacting ? "Summarizing…" : over ? "Older messages may be summarized on send" : "";
 }
+usageDetails.addEventListener("toggle", sbUpdate);
 /** Name of the provider serving the current model, for the status bar. */
 function providerLabel(): string {
   const hit = catalog.find((c) => c.provider_id === currentProviderId);
   if (hit) return hit.provider_name;
-  const p = providers.find((x) => x.id === currentProviderId) || providers[0];
+  const p = providers.find((x) => x.id === currentProviderId);
   if (p) return p.name || p.id;
-  return "none";
+  return currentProviderId ? "Unavailable" : "";
 }
 
 const setBusy = (b: boolean) => {
@@ -249,7 +290,7 @@ function outputTurn(): Turn {
 function compactionMark(): HTMLElement {
   const el = document.createElement("div");
   el.className = "compacted";
-  el.innerHTML = `<span class="compacted-rule"></span><span class="compacted-label">context compacted</span><span class="compacted-rule"></span>`;
+  el.innerHTML = `<span class="compacted-rule"></span><span class="compacted-label">Older messages summarized</span><span class="compacted-rule"></span>`;
   el.title = "Earlier messages were summarised to free up context";
   return el;
 }
@@ -299,10 +340,6 @@ function setText(t: Turn): void {
 /// stylesheet's `.think` rules instead of the three copies of inline CSS this
 /// used to carry around.
 ///
-/// The `<span class="pac">` between the label and the preview is Pac-Man: he
-/// faces the preview text — which slides leftward as reasoning is pushed in —
-/// and chomps while the panel is .live. Drawn in style.css under "Pac-Man".
-///
 /// Always starts collapsed, including while reasoning is still streaming: an
 /// open panel shoves the actual answer off screen for as long as the model
 /// thinks. The summary carries a one-line preview so a collapsed panel still
@@ -311,7 +348,7 @@ function thinkBody(t: Turn): HTMLElement {
   if (!t.thinkEl) {
     const d = document.createElement("details");
     d.className = "think live";
-    d.innerHTML = `<summary>Thinking<span class="pac" aria-hidden="true"></span><span class="think-preview"></span></summary><div class="think-body"></div>`;
+    d.innerHTML = `<summary>Thinking<span class="think-preview"></span></summary><div class="think-body"></div>`;
     t.body.insertBefore(d, t.textEl);
     t.thinkEl = d;
   }
@@ -336,23 +373,17 @@ function thinkTouch(t: Turn): void {
 function addToolCard(t: Turn, id: string, name: string, args: string): void {
   const card = document.createElement("div");
   card.className = "tool pending";
-  Object.assign(card.style, {
-    margin: "14px 0", border: "1px solid var(--edge)", borderLeft: "3px solid var(--warn)",
-    borderRadius: "12px", background: "var(--bg-2)", overflow: "hidden",
-    fontFamily: "var(--font)",
-  });
   card.innerHTML = `
-    <div class="tool-head" style="display:flex;align-items:center;gap:12px;padding:14px 18px 14px 20px;min-height:52px;">
-      <span class="tool-ico" style="width:28px;height:28px;background:var(--bg-3);border-radius:8px;display:inline-flex;align-items:center;justify-content:center;color:var(--accent);flex:none;font-size:14px;">&#9881;</span>
-      <span class="tool-name" style="font-family:var(--mono);font-size:13px;font-weight:600;color:var(--text);flex:none;"></span>
-      <span class="tool-preview" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);font-size:12px;color:var(--text-faint);"></span>
-      <span class="tool-state" style="font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;padding:3px 10px;border-radius:999px;background:rgba(251,191,36,0.1);color:var(--warn);border:1px solid rgba(251,191,36,0.3);flex:none;">running</span>
+    <button class="tool-head" type="button" aria-expanded="false">
+      <span class="tool-name"></span>
+      <span class="tool-preview"></span>
+      <span class="tool-state">Running</span>
       <span class="chev"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 3l5 5-5 5"/></svg></span>
-    </div>
+    </button>
     <div class="tool-body">
       <div class="label">input</div>
       <pre class="in"></pre>
-      <div class="tool-out-row"><span class="label" style="padding:0">output</span><button class="tool-copy" type="button">&#10697; copy</button></div>
+      <div class="tool-out-row" hidden><span class="label">output</span><button class="tool-copy" type="button">Copy</button></div>
       <pre class="out"></pre>
     </div>`;
   card.querySelector(".tool-name")!.textContent = name;
@@ -364,8 +395,7 @@ function addToolCard(t: Turn, id: string, name: string, args: string): void {
   const outputEl = card.querySelector(".out") as HTMLElement;
   const head = card.querySelector(".tool-head") as HTMLElement;
   head.addEventListener("click", () => {
-    card.classList.toggle("open");
-    if (card.classList.contains("open")) scrollBottom();
+    head.setAttribute("aria-expanded", String(card.classList.toggle("open")));
   });
   t.body.appendChild(card);
   t.tools.set(id, { el: card, stateEl, outputEl });
@@ -377,20 +407,9 @@ function resolveTool(id: string, success: boolean, output: string): void {
     const b = t.tools.get(id);
     if (b) {
       b.el.classList.remove("pending");
-      // Update inline styles (they override CSS classes)
-      b.el.style.borderLeft = success ? "3px solid var(--accent-2)" : "3px solid var(--err)";
-      const chip = b.stateEl;
-      if (success) {
-        chip.style.background = "rgba(110,231,183,0.08)";
-        chip.style.color = "var(--accent-2)";
-        chip.style.border = "1px solid rgba(110,231,183,0.25)";
-      } else {
-        chip.style.background = "rgba(248,113,113,0.08)";
-        chip.style.color = "var(--err)";
-        chip.style.border = "1px solid rgba(248,113,113,0.3)";
-      }
       b.el.classList.add(success ? "ok" : "err");
-      b.stateEl.textContent = success ? "done" : "error";
+      b.stateEl.textContent = success ? "Done" : "Error";
+      b.el.querySelector<HTMLElement>(".tool-out-row")!.hidden = false;
       const copyBtn = b.el.querySelector(".tool-copy") as HTMLButtonElement;
       wireCopy(copyBtn, () => output);
       const inTxt = ((b.el.querySelector(".in") as HTMLElement).textContent || "");
@@ -409,9 +428,16 @@ function resolveTool(id: string, success: boolean, output: string): void {
       }
       if (output.length > 2400) {
         b.outputEl.classList.add("clamped");
-        b.outputEl.addEventListener("click", () => {
-          b.outputEl.classList.toggle("clamped");
-        });
+        const more = document.createElement("button");
+        more.className = "text-btn expand-output";
+        more.textContent = "Show more";
+        more.setAttribute("aria-expanded", "false");
+        more.onclick = () => {
+          const collapsed = b.outputEl.classList.toggle("clamped");
+          more.textContent = collapsed ? "Show more" : "Show less";
+          more.setAttribute("aria-expanded", String(!collapsed));
+        };
+        b.outputEl.after(more);
       }
       return;
     }
@@ -419,37 +445,121 @@ function resolveTool(id: string, success: boolean, output: string): void {
 }
 
 // ---------- empty state & helpers ----------
-const suggestions = [
-  "Summarize the current directory and suggest next steps",
-  "Write a tiny CLI in Rust and test it",
-  "Explain what's in this repo at a glance",
-  "Draft a bullet list of risks in this codebase",
-];
+function activeChat() {
+  return sessions.find(s => s.id === currentSession);
+}
 
-function renderSuggestions(): void {
-  const box = document.getElementById("suggestions")!;
-  suggestions.forEach((s) => {
-    const b = document.createElement("button");
-    b.textContent = s;
-    b.addEventListener("click", () => {
-      input.value = s;
-      doSend();
-    });
-    box.appendChild(b);
-  });
+function activeProject() {
+  return projects.find(p => p.id === (activeChat()?.project || currentProject));
+}
+
+function selectedChoice() {
+  const saved = cur().draftTarget ?? activeChat()?.route;
+  const connection = providers.find(p => p.id === currentProviderId);
+  if (saved && (!connection || saved.provider !== currentProviderId || saved.model !== currentModel || saved.mode.revision !== connection.mode.revision
+    || saved.mode.kind !== connection.mode.kind || saved.mode.wire !== connection.mode.wire
+    || saved.mode.auth !== connection.mode.auth || saved.mode.account !== connection.mode.account)) return undefined;
+  return catalog.find(c => c.provider_id === currentProviderId && c.model === currentModel);
+}
+
+function destination(choice: api.ModelChoice): api.Destination {
+  const provider = providers.find(p => p.id === choice.provider_id);
+  if (!provider) throw new Error("This connection is no longer available. Choose a model.");
+  return { provider: provider.id, model: choice.model, mode: { ...provider.mode }, base_url: provider.base_url };
+}
+
+function rememberDraft() {
+  const s = cur();
+  s.draft = input.value;
+  if (!s.draft && !s.images.length) s.draftTarget = undefined;
+  else if (!s.draftTarget) {
+    const choice = selectedChoice();
+    if (choice) s.draftTarget = destination(choice);
+  }
+}
+
+function attachmentBlock(s: ChatUI) {
+  if (s.images.some(image => image.reading)) return "Reading pasted image…";
+  if (s.images.some(image => !image.url)) return "Remove the unreadable image or paste it again.";
+  return "";
+}
+
+function needsProtectedMode(): boolean {
+  return !protectedHost && (!!activeChat()?.route?.grant || providers.some(p => p.id === currentProviderId && p.mode.auth !== "key"));
 }
 
 function updateEmpty(): void {
-  empty.classList.toggle("hidden", turns.length > 0 || isRunning());
+  const chat = activeChat();
+  const project = activeProject();
+  const choice = selectedChoice();
+  const review = !!chat?.route?.review;
+  const setup = !choice && !currentModel && !catalog.length;
+  const blank = !turns.length && !isRunning() && !review;
+  empty.classList.toggle("hidden", !blank);
+  empty.classList.toggle("compose-start", blank && !!choice && !!chat && !cur().worktree);
+  conv.hidden = blank;
+  const hiddenBefore = composer.hidden || messageBox.hidden;
+  messageBox.hidden = !(isRunning() || cur().worktree || (!setup && !review && currentSession));
+  composerControls.hidden = !catalog.length && !currentModel;
+  composer.hidden = messageBox.hidden && composerControls.hidden;
+  if (hiddenBefore && !messageBox.hidden) autoGrow();
+  document.getElementById("statusbar")!.hidden = setup && (!project?.workspace || !!project.scratch) && !restartNeeded && !protectedHost;
+  document.getElementById("btn-new")!.hidden = setup && blank;
+  document.getElementById("btn-search")!.hidden = !api.isTauri || (!turns.length && sessions.length < 2);
+  updatePermissions();
+  if (!blank) return;
+  const title = document.getElementById("empty-title")!;
+  const sub = document.getElementById("empty-sub")!;
+  const actions = document.getElementById("empty-actions")!;
+  actions.replaceChildren();
+  const action = (text: string, fn: () => void) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "empty-action";
+    b.textContent = text;
+    b.onclick = fn;
+    actions.append(b);
+  };
+  if (setup && !providers.length) {
+    title.textContent = "Connect a model";
+    sub.textContent = "Choose where e sends your messages.";
+    actions.append(connectionChoices(kind => void openSettings("connections", kind)));
+  } else if (setup) {
+    title.textContent = "No models enabled";
+    sub.textContent = "Enable a connection and at least one model, or add another connection.";
+    action("Manage connections", () => void openSettings());
+  } else if (!currentSession) {
+    title.textContent = "Start a chat";
+    sub.textContent = "Use a project folder or start without one.";
+    action("New chat", () => void newChat());
+    action("Open folder…", () => void openFolder());
+  } else if (!choice) {
+    title.textContent = currentModel ? "Connection unavailable" : "Choose a model";
+    sub.textContent = currentModel ? "This chat won’t be sent to another connection." : "Pick the model for this chat.";
+    if (catalog.length) action("Choose model", openPicker);
+    action("Manage connections", () => void openSettings());
+  } else {
+    const folder = !chat?.detached && project && !project.scratch;
+    title.textContent = folder ? `New chat in ${project.name}` : chat?.detached ? "Detached chat" : "New chat";
+    sub.textContent = chat?.detached ? "This chat uses its original folder, outside the current project."
+      : folder ? "" : "Open a project folder or work without one.";
+    if (!folder && !chat?.detached && setupStep?.action !== "folder") action("Open folder…", () => void openFolder());
+    if (folder && protectedHost && !setupStep && choice.kind !== "local") {
+      action("Project access", () => void openSettings("access"));
+    }
+  }
 }
 
 function scrollBottom(): void {
   conv.scrollTop = conv.scrollHeight;
 }
 
+// Older WebView2 versions need a fallback for field-sizing: content.
+const resizesNatively = CSS.supports("field-sizing", "content");
 function autoGrow(): void {
-  input.style.height = "0";
-  input.style.height = Math.min(input.scrollHeight, 200) + "px";
+  if (resizesNatively || composer.hidden || messageBox.hidden) return;
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight}px`;
 }
 
 const SEND_ICON = `<svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 12l16-7-6 16-2.5-6.5L4 12z" fill="currentColor"/></svg>`;
@@ -457,15 +567,23 @@ const STOP_ICON = `<svg viewBox="0 0 24 24" width="16" height="16"><rect x="7" y
 
 function updateInputState(): void {
   const running = isRunning();
+  const review = !!activeChat()?.route?.review;
+  const choice = selectedChoice();
+  const canSend = !!choice && !review && !needsProtectedMode() && !setupStep;
   // While running this is the Stop button, so it must stay clickable — it used
   // to be disabled by the same flag that turned it into Stop, which is why
   // Stop appeared to do nothing.
-  sendBtn.disabled = !running && input.value.trim() === "";
+  input.readOnly = review;
+  const blocked = attachmentBlock(cur());
+  effortSelect.disabled = running || review || pickerMenu.inert;
+  sendBtn.disabled = running ? cur().stopping : pickerMenu.inert || !input.value.trim() || (!canSend || !!blocked) && !input.value.trimStart().startsWith("/");
   sendBtn.classList.toggle("stop", running);
-  sendBtn.title = running ? "Stop" : "Send";
+  sendBtn.title = running ? "Stop (Esc)" : "Send (Enter) · Shift+Enter for a new line";
   sendBtn.setAttribute("aria-label", running ? "Stop" : "Send");
   sendBtn.innerHTML = running ? STOP_ICON : SEND_ICON;
-  input.placeholder = running ? "Reply — sent when this chat finishes…" : "Ask e to do something…";
+  input.placeholder = review ? "Read-only review" : running ? "Queue a follow-up…" : canSend ? "Ask e to do something…"
+    : choice ? "Draft a message while finishing setup…" : "Choose a model before sending";
+  composerHint.textContent = blocked || (running && !review ? "Enter to queue · Ctrl+Enter to steer · Esc to stop" : "");
 }
 
 /// Turn a raw engine/provider error into something a human can act on.
@@ -489,9 +607,18 @@ function explainError(raw: string): ErrInfo {
 
   let title = "Run failed";
   let hint = message || "";
-  if (/^no provider configured/i.test(raw)) {
-    title = "No provider yet";
-    hint = "Open Settings (⚙) to add an OpenAI-compatible provider — a base URL, and a key if it needs one — then pick a model from the title bar.";
+  if (/^no provider configured|^select a model|connection changed|no longer enabled/i.test(raw)) {
+    title = "Connection unavailable";
+    hint = "Check Connections in Settings. Use a new chat to switch destinations.";
+  } else if (/reauth_required|recipient_blocked|connection_required|protected mode|sign-in unavailable/i.test(raw)) {
+    title = "Project access needed";
+    hint = "Check the model, project and service sign-ins in Project access.";
+  } else if (/outcome_unknown/i.test(raw)) {
+    title = "Check the result in Azure";
+    hint = "This action may already have happened. Check its receipt in Project access before trying again.";
+  } else if (/^install the optional windows copilot/i.test(raw)) {
+    title = "Copilot component not found";
+    hint = raw;
   } else if (/^workspace folder does not exist/i.test(raw)) {
     title = "Workspace folder is missing";
     hint = raw.replace(/^workspace folder does not exist:\s*/i, "Folder: ");
@@ -512,7 +639,7 @@ function explainError(raw: string): ErrInfo {
     hint = "The provider is still throttling after several automatic retries — wait a bit before sending again, or switch model.";
   } else if (code === "401" || code === "403") {
     title = "Authentication failed";
-    hint = "Check this provider's API key in Settings (⚙).";
+    hint = "Check the connection’s credentials and any required project sign-ins.";
   } else if (code === "404") {
     title = "Model not available";
     hint = "The provider doesn't serve this model. Pick another from the model picker.";
@@ -554,6 +681,14 @@ function errorCard(raw: string): HTMLElement {
     hint.className = "errcard-hint";
     hint.textContent = info.hint;
     el.appendChild(hint);
+  }
+  const access = /reauth_required|recipient_blocked|connection_required|protected mode|sign-in unavailable|outcome_unknown/i.test(raw);
+  if (access || info.title === "Connection unavailable" || info.title === "Authentication failed" || info.title === "Copilot component not found") {
+    const fix = document.createElement("button");
+    fix.className = "text-btn";
+    fix.textContent = access ? "Open project access" : "Manage connections";
+    fix.onclick = () => void openSettings(access ? "access" : "connections");
+    el.append(fix);
   }
   if (info.tags.length) {
     const meta = document.createElement("div");
@@ -606,9 +741,6 @@ function setError(msg: string): void {
 /** Last-saved provider list; Settings edits a copy so Cancel really cancels. */
 let providers: ProviderItem[] = [];
 let currentWs = "";
-/** Provider open in the Settings editor. Purely an editing cursor — there is
- *  no "active provider" to choose any more; picking a model picks one. */
-let editingProviderId = "";
 /** Every model on offer across all enabled providers — what the picker shows. */
 let catalog: api.ModelChoice[] = [];
 let currentModel = "";
@@ -621,23 +753,34 @@ let currentProviderId = "";
 const queuedChip = document.createElement("div");
 queuedChip.id = "queued";
 queuedChip.hidden = true;
-queuedChip.innerHTML = `<span class="q-tag">queued</span><span class="q-text"></span><button class="q-x" type="button" title="Cancel queued message">×</button>`;
+queuedChip.innerHTML = `<span class="q-tag">Queued</span><span class="q-text"></span><button class="q-x" type="button" title="Return queued message to your draft">Edit</button>`;
 const queuedText = queuedChip.querySelector(".q-text") as HTMLElement;
-(queuedChip.querySelector(".q-x") as HTMLButtonElement).addEventListener("click", () => {
-  const s = cur();
-  input.value = s.queued;
-  s.queued = "";
-  renderQueued();
-  autoGrow();
-  updateInputState();
+function returnToDraft(s: ChatUI, message: Outgoing): void {
+  s.draft = [message.text, s.draft].filter(Boolean).join("\n\n");
+  s.draftTarget = message.target;
+  s.images.unshift(...message.images);
+  if (s === cur()) restoreDraft();
+}
+
+function unqueue(s: ChatUI): void {
+  if (!s.queued) return;
+  const message = s.queued;
+  s.queued = null;
+  returnToDraft(s, message);
+  if (s === cur()) renderQueued();
+}
+
+queuedChip.querySelector("button")!.addEventListener("click", () => {
+  unqueue(cur());
   input.focus();
 });
 document.getElementById("composer-wrap")!.insertBefore(queuedChip, document.getElementById("composer"));
 
 function renderQueued(): void {
-  const q = currentSession ? cur().queued : "";
+  const q = cur().queued;
   queuedChip.hidden = !q;
-  queuedText.textContent = q;
+  const count = q?.images.length ?? 0;
+  queuedText.textContent = (q?.text ?? "") + (count ? ` · ${count} image${count === 1 ? "" : "s"}` : "");
   queuedChip.title = q ? "Will be sent to this chat when the current run finishes" : "";
 }
 
@@ -679,9 +822,11 @@ function renderActivity(): void {
 
   activity.hidden = !running && !approval && !worktree;
   if (approval) {
-    actText.textContent = `allow ${approval.tool}?`;
-    actStep.textContent = approval.preview || "";
-    actStep.title = approval.preview || "";
+    actText.textContent = approval.tool === "powershell" ? "Run this PowerShell command?" : "Write this file?";
+    actStep.textContent = approval.preview;
+    actStep.title = "";
+    actStep.tabIndex = 0;
+    actTime.textContent = "";
   } else if (worktree) {
     actText.textContent = worktree.message;
     actStep.textContent = "";
@@ -693,7 +838,7 @@ function renderActivity(): void {
   }
   actApprove.hidden = !approval;
   actDeny.hidden = !approval;
-  actSteer.hidden = !running;
+  if (!approval) actStep.removeAttribute("tabindex");
   activity.classList.toggle("awaiting", !!approval);
   activity.classList.toggle("retrying", !!retry);
   activity.classList.toggle("failed", worktree?.phase === "error");
@@ -704,6 +849,7 @@ function renderActivity(): void {
     window.clearInterval(actTimer);
     actTimer = 0;
   }
+  updateStatus();
 }
 
 function hideActivity(): void {
@@ -723,24 +869,39 @@ function applyChatUI(): void {
   renderQueued();
   updateInputState();
   updateEmpty();
-  const preparing = cur().worktree?.phase === "preparing";
-  setBusy(isRunning() || preparing);
-  const s = currentSession ? cur() : null;
-  statusWrap.classList.toggle("error", !!s && s.errored && !s.running);
-  statusText.textContent = !s ? "ready" : preparing ? "preparing" : s.running ? "working" : s.errored ? "error" : "ready";
+  updateChatBanner();
   sbUpdate();
+}
+
+function updateStatus(): void {
+  const s = currentSession ? cur() : null;
+  const preparing = s?.worktree?.phase === "preparing";
+  setBusy(!s?.approval && (isRunning() || preparing));
+  statusWrap.classList.toggle("error", !!s && s.errored && !s.running);
+  statusWrap.classList.toggle("awaiting", !!s?.approval);
+  statusText.textContent = !api.isTauri ? "Browser preview" : s?.approval ? "Awaiting approval" : preparing ? "Preparing"
+    : s?.stopping ? "Stopping" : s?.running ? "Working" : s?.errored ? "Error" : "";
+  statusWrap.hidden = !statusText.textContent;
 }
 
 actApprove.addEventListener("click", () => resolveApproval(true));
 actDeny.addEventListener("click", () => resolveApproval(false));
 
-function resolveApproval(ok: boolean): void {
+async function resolveApproval(ok: boolean): Promise<void> {
   const s = currentSession ? cur() : null;
   if (!s || !s.approval) return;
   const id = s.approval.id;
-  s.approval = null;
-  renderActivity();
-  void api.approvalResolve(id, ok);
+  actDeny.disabled = actApprove.disabled = true;
+  try {
+    await api.approvalResolve(id, ok);
+    if (s.approval?.id === id) s.approval = null;
+    renderActivity();
+    renderSessions();
+  } catch (e) {
+    notify(`Could not send your decision: ${e}`, "error");
+  } finally {
+    actDeny.disabled = actApprove.disabled = false;
+  }
 }
 
 // ---------- slash commands + @file references (M2: control) ----------
@@ -748,7 +909,7 @@ function resolveApproval(ok: boolean): void {
 // reference resolved to `undefined` and @file silently never worked.
 const ATTR_RE = String.raw`(^|\s)@([^\s@,.;:!?"'()]+)`;
 
-async function expandAttachments(text: string): Promise<string> {
+async function expandAttachments(sid: string, text: string): Promise<string> {
   const paths: string[] = [];
   const re = new RegExp(ATTR_RE, "g");
   let m: RegExpExecArray | null;
@@ -759,7 +920,7 @@ async function expandAttachments(text: string): Promise<string> {
   let ctx = "";
   for (const p of paths) {
     try {
-      const att = await api.readAttachment(p);
+      const att = await api.readAttachment(sid, p);
       if (!att.content) continue;
       ctx += "```" + p + "\n" + att.content + "\n```\n\n";
     } catch {
@@ -769,18 +930,31 @@ async function expandAttachments(text: string): Promise<string> {
   return ctx;
 }
 
-const HELP = `**Commands**\n- \`/new\` — new conversation\n- \`/model\` — switch model\n- \`/settings\` — open settings\n- \`/extensions\` — plugins, skills and MCP servers\n- \`/reload\` — re-read extensions (no restart)\n- \`/yolo [on|off]\` — auto-approve risky tools (powershell, write_file)\n- \`/sandbox [on|off]\` — toggle MXC sandboxing of commands\n- \`/help\` — this help\n\n**File references**\nType \`@path\` (e.g. \`fix @src/main.ts\`) to include a file in context.`;
+const HELP = `**Chat shortcuts**
+- \`Ctrl+N\` or \`/new\` — start a chat without clearing this one
+- \`Ctrl+K\` — search chats and messages
+- \`Ctrl+M\` or \`/model\` — choose a model
+- \`Ctrl+,\` or \`/settings\` — open settings
+- \`/extensions\` — plugins, skills and MCP servers
+- \`/reload\` — reload extensions
+- \`/yolo [on|off]\` — allow commands and file writes without asking
+- \`/sandbox [on|off]\` — run commands in a Windows sandbox
+
+Type \`@path\` to include a file. During a run, Enter queues a message, Ctrl+Enter stops and sends the replacement, and Esc stops without sending the queue.`;
 
 /// Single source of truth for YOLO: the settings checkbox reads the same saved
 /// config, so the two controls cannot drift apart.
 async function toggleYolo(arg: string): Promise<void> {
   try {
+    if (protectedHost) throw new Error("Commands and writes are off in Protected mode.");
     const cfg = await api.getConfig();
     const next = arg === "on" ? true : arg === "off" ? false : !cfg.yolo;
+    if (next && !await confirmModal("Allow PowerShell and file writes without prompting, outside the Windows sandbox?", "Enable auto-approval?", "Enable", "Cancel")) return;
     cfg.yolo = next;
+    if (next) cfg.sandbox = false;
     await api.saveConfig(cfg);
-    setYoloIndicator(next);
-    notify(next ? "YOLO mode ON — powershell & write_file run without asking" : "YOLO mode OFF — risky tools ask first", next ? "error" : "info");
+    await syncModelState();
+    notify(next ? "Auto-approval on" : "Auto-approval off", next ? "error" : "info");
   } catch (e) {
     notify(String(e), "error");
   }
@@ -790,13 +964,15 @@ async function toggleYolo(arg: string): Promise<void> {
 /// so the settings checkbox (which fills from the same file) cannot drift.
 async function toggleSandbox(arg: string): Promise<void> {
   try {
+    if (protectedHost) throw new Error("Commands and writes are off in Protected mode.");
     const cfg = await api.getConfig();
     const next = arg === "on" ? true : arg === "off" ? false : !cfg.sandbox;
+    if (next && !await api.sandboxAvailable()) throw new Error("Windows process containers are unavailable on this PC.");
     cfg.sandbox = next;
+    if (next) cfg.yolo = false;
     await api.saveConfig(cfg);
-    setSandboxIndicator(next);
-    if (overlay.classList.contains("open")) el<HTMLInputElement>("#cfg-sandbox").checked = next;
-    notify(next ? "Sandbox ON — commands run in an MXC container, writes fenced to the workspace" : "Sandbox OFF — risky tools ask first");
+    await syncModelState();
+    notify(next ? "Windows sandbox on" : "Windows sandbox off");
   } catch (e) {
     notify(String(e), "error");
   }
@@ -819,28 +995,7 @@ function runSlash(cmd: string): void {
   };
   switch (c) {
     case "/new":
-      // Clear only once the backend agrees. It refuses while a run is in
-      // flight, and since slash commands now skip the queue this is reachable
-      // mid-run: wiping first would leave the live run streaming into a
-      // transcript that no longer matches the stored history.
-      void (async () => {
-        try {
-          await api.clearSession(currentSession);
-        } catch (e) {
-          notify(String(e), "error");
-          return;
-        }
-        conv.innerHTML = "";
-        turns = [];
-        empty.classList.remove("hidden");
-        if (currentSession) {
-          const s = cur();
-          s.liveText = "";
-          s.liveReason = "";
-        }
-        resetSB();
-        applyChatUI();
-      })();
+      void newChat();
       break;
     case "/model":
       closePicker();
@@ -852,7 +1007,7 @@ function runSlash(cmd: string): void {
       break;
     case "/extensions":
       closePicker();
-      void openSettings(true);
+      void openSettings("extensions");
       break;
     case "/reload":
       void reloadExtensions();
@@ -876,14 +1031,15 @@ function sessionName(sid: string): string {
   return sessions.find((x) => x.id === sid)?.name || "chat";
 }
 
-async function doSend(): Promise<void> {
+async function doSend(steer = false): Promise<void> {
   const text = input.value.trim();
-  if (!text) return;
+  if (!text || input.readOnly || composer.inert || pickerMenu.inert) return;
 
   // Slash commands are UI actions, not model input: they need no chat and are
   // never queued behind an in-flight run.
   if (text.startsWith("/")) {
     input.value = "";
+    rememberDraft();
     autoGrow();
     updateInputState();
     closeSlash();
@@ -895,24 +1051,48 @@ async function doSend(): Promise<void> {
     notify("No chat selected", "error");
     return;
   }
+  const choice = selectedChoice();
+  if (!choice) {
+    if (catalog.length) openPicker();
+    else void openSettings();
+    return;
+  }
+  if (needsProtectedMode()) {
+    void openSettings("run");
+    return;
+  }
+  if (setupStep) {
+    document.querySelector<HTMLButtonElement>("#chat-banner button")?.focus();
+    return;
+  }
   const sid = currentSession;
   const s = ui(sid);
+  if (attachmentBlock(s)) {
+    updateInputState();
+    return;
+  }
+  if (s.images.length && choice.kind.startsWith("copilot")) {
+    notify("Copilot accepts text only. Remove the images to send.", "error");
+    return;
+  }
+  const message = { text, images: s.images.splice(0), target: s.draftTarget ?? destination(choice) };
+  input.value = s.draft = "";
+  s.draftTarget = undefined;
+  renderAttachments();
+  autoGrow();
+  updateInputState();
 
   if (s.running) {
-    // Queue against *this* chat, not a global slot, and show it.
-    s.queued = s.queued ? s.queued + "\n\n" + text : text;
-    input.value = "";
-    autoGrow();
+    if (s.queued) {
+      s.queued.text += "\n\n" + text;
+      s.queued.images.push(...message.images);
+    } else s.queued = message;
     renderQueued();
-    updateInputState();
-    notify("Queued for “" + sessionName(sid) + "” — sends when this run finishes", "info");
+    if (steer) await stopCurrent(true);
     return;
   }
 
-  input.value = "";
-  autoGrow();
-  updateInputState();
-  await startRun(sid, text);
+  await startRun(sid, message);
 }
 
 /// Summarise old history when the *live context* is close to the model's
@@ -923,7 +1103,7 @@ async function doSend(): Promise<void> {
 /// This is the *only* place compaction is triggered, which is what makes
 /// switching to a smaller model safe: the budget on screen shrinks at once, but
 /// nothing is summarised until the user actually sends a turn to that model.
-async function maybeCompact(sid: string): Promise<void> {
+async function maybeCompact(sid: string, target: api.Destination): Promise<void> {
   const s = ui(sid);
   // Re-read rather than trust the cache. This chat may have been moved to a
   // smaller model since its last run, and a queued chat is by definition not
@@ -933,19 +1113,20 @@ async function maybeCompact(sid: string): Promise<void> {
   if (!win || used < win * COMPACT_AT) return;
 
   s.compacting = true;
-  s.activityText = "compacting context…";
+  s.activityText = "Summarizing older messages…";
   if (sid === currentSession) {
     sbUpdate();
     renderActivity();
   }
   try {
-    const r = await api.compactSession(sid);
+    const r = await api.compactSession(sid, target);
     // The backend stops a compaction mid-summary when Stop is pressed during
     // its backoff wait. Treat that as the stop it was, not as a failure.
     if (r.stopped) s.stopping = true;
     if (r.compacted) {
       // The next run reports the real size; treat the window as reset until then.
       s.ctxIn = 0;
+      s.contextEstimate = undefined;
       // Re-rendering history here would drop the user turn that startRun has
       // already put on screen but not yet persisted, so splice the marker in
       // ahead of it instead.
@@ -955,8 +1136,8 @@ async function maybeCompact(sid: string): Promise<void> {
         else conv.appendChild(compactionMark());
       }
     }
-  } catch {
-    // Compaction is best-effort: a failed summary must never block the send.
+  } catch (error) {
+    throw new Error(`Could not summarize older messages. Nothing was sent to continue the chat. ${error}`);
   } finally {
     s.compacting = false;
     // Don't talk over a stop the user asked for while we were compacting.
@@ -973,12 +1154,14 @@ async function maybeCompact(sid: string): Promise<void> {
 
 /// Start a run against an explicit chat. Safe to call for a chat that is not
 /// on screen (that's how a queued message is flushed).
-async function startRun(sid: string, text: string): Promise<void> {
+async function startRun(sid: string, message: Outgoing): Promise<void> {
+  const { text, images, target } = message;
   const s = ui(sid);
   const onScreen = sid === currentSession;
 
   s.liveText = "";
   s.liveReason = "";
+  s.localAction = false;
   s.running = true;
   s.stopping = false;
   s.errored = false;
@@ -1003,47 +1186,57 @@ async function startRun(sid: string, text: string): Promise<void> {
         await refreshSessions();
         updateChatTitle();
         updateChatBanner();
-      });
+      }).catch(e => notify(`Could not update the chat title: ${e}`, "error"));
     }
   }
 
   try {
     s.sending = true;
-    const ctx = await expandAttachments(text);
-    const urls = onScreen ? attachments.map((a) => a.url).filter(Boolean) : [];
+    const ctx = await expandAttachments(sid, text);
+    const urls = images.map(a => a.url);
     s.liveIn = Math.floor((text.length + ctx.length) / 4);
     if (sid === currentSession) sbUpdate();
-    await maybeCompact(sid);
+    if (!s.stopping) await maybeCompact(sid, target);
     // Stop pressed while we were still preparing (reading @files, checking the
     // context, compacting): there was no run to cancel, so honour it here
     // instead of starting the one the user just stopped.
     if (s.stopping) {
-      abortBeforeStart(sid, text);
+      abortBeforeStart(sid, message);
       return;
     }
-    await api.sendText(sid, ctx ? text + "\n\n## Referenced files\n" + ctx : text, urls);
+    await api.sendText(sid, ctx ? text + "\n\n## Referenced files\n" + ctx : text, urls, target);
     // Stop landed while the send itself was in flight, before the backend had
     // registered the run. There is a flag to set now, so re-issue it.
-    if (s.stopping) void api.cancelRun(sid);
-    if (onScreen) {
-      attachments = [];
-      renderAttachments();
-    }
+    if (s.stopping) void api.cancelRun(sid).catch(e => stopFailed(sid, e));
   } catch (e) {
+    unqueue(s);
+    returnToDraft(s, message);
     s.running = false;
     s.stopping = false;
     s.startedAt = 0;
+    s.liveIn = 0;
     s.errored = true;
     chatState[sid] = "error";
     renderSessions();
-    if (sid === currentSession) setError(String(e));
+    if (sid === currentSession) {
+      removeUnsentTurn(text);
+      setError(String(e));
+    }
     else notify("“" + sessionName(sid) + "”: " + String(e), "error");
   } finally {
     s.sending = false;
   }
 }
 
+const finishedRuns = new Set<string>();
 api.onEngineEvent((ev) => {
+  if (ev.runId) {
+    if (finishedRuns.has(ev.runId)) return;
+    if (ev.type === "done") {
+      finishedRuns.add(ev.runId);
+      if (finishedRuns.size > 64) finishedRuns.delete(finishedRuns.values().next().value!);
+    }
+  }
   dispatchToPlugins(ev);
 
   // Plugin tool calls carry a correlation id in `sid`, not a chat id.
@@ -1089,6 +1282,9 @@ api.onEngineEvent((ev) => {
   // ---- bookkeeping: happens for every chat, on screen or not ----
   let sidebarDirty = false;
   switch (ev.type) {
+    case "tool_result":
+      if (ev.success && (ev.name === "powershell" || ev.name === "write_file")) chat.localAction = true;
+      break;
     case "retry":
       // A backoff announced after the user pressed Stop is one we are about to
       // cut short; showing its countdown would bury the "stopping…" that says
@@ -1114,15 +1310,23 @@ api.onEngineEvent((ev) => {
       break;
     case "approval_request":
       chat.approval = { id: ev.id, tool: ev.tool, preview: ev.preview || "" };
+      sidebarDirty = true;
       if (!onScreen) notify("“" + sessionName(sid) + "” needs approval for " + ev.tool, "info");
       break;
     case "approval_close":
       if (chat.approval && chat.approval.id === ev.id) chat.approval = null;
+      sidebarDirty = true;
       break;
     case "summary":
       chat.baseIn += ev.tokensIn || 0;
       chat.baseOut += ev.tokensOut || 0;
-      if (ev.contextTokens) chat.ctxIn = ev.contextTokens;
+      if (ev.contextTokens) {
+        chat.ctxIn = ev.contextTokens;
+        chat.contextEstimate = undefined;
+      } else if (!ev.error && (chat.liveIn || chat.liveOut)) {
+        // Some endpoints omit usage. Estimate for display only, not compaction.
+        chat.contextEstimate = (chat.contextEstimate ?? chat.ctxIn) + chat.liveIn + chat.liveOut;
+      }
       chat.liveIn = 0;
       chat.liveOut = 0;
       if (typeof ev.cost === "number" && !isNaN(ev.cost)) {
@@ -1175,7 +1379,7 @@ api.onEngineEvent((ev) => {
         if (!t || !t.hasCaret) t = addAssistantTurn();
         t.raw += ev.text;
         setText(t);
-        sbUpdate();
+        if (usageDetails.matches(":popover-open")) sbUpdate();
         scrollBottom();
         break;
       }
@@ -1236,13 +1440,23 @@ api.onEngineEvent((ev) => {
   }
 
   // ---- flush this chat's queued message once it's free ----
-  if (ev.type === "done" && chat.queued) {
-    const q = chat.queued;
-    chat.queued = "";
-    if (onScreen) renderQueued();
-    setTimeout(() => void startRun(sid, q), 10);
+  if (ev.type === "done") {
+    if (chat.errored) unqueue(chat);
+    else flushQueued(sid);
+    void refreshSessions().then(() => {
+      if (sid === currentSession) updateChatBanner();
+    }).catch(e => notify(`Could not refresh chat status: ${e}`, "error"));
   }
 });
+
+function flushQueued(sid: string): void {
+  const s = ui(sid);
+  if (!s.queued) return;
+  const message = s.queued;
+  s.queued = null;
+  if (sid === currentSession) renderQueued();
+  void startRun(sid, message);
+}
 
 // ---------- model picker (every enabled model, grouped by provider) ----------
 const pickerMenu = document.getElementById("picker-menu") as HTMLElement;
@@ -1252,7 +1466,6 @@ const pickerList = document.getElementById("picker-list") as HTMLElement;
 /** Levels to offer when a provider says a model reasons but not with which
  *  levels. The OpenAI-compatible set, which is what `reasoning_effort` means. */
 const DEFAULT_EFFORTS = ["minimal", "low", "medium", "high"];
-const EFFORT_LABEL: Record<string, string> = { minimal: "min", medium: "med" };
 
 /** Levels to show for a model: the ones its provider named, or the standard
  *  set when it only said "this one reasons". */
@@ -1261,22 +1474,36 @@ function effortsFor(c: api.ModelChoice): string[] {
   return named.length ? named : DEFAULT_EFFORTS;
 }
 
-/** Whether the level chips belong on this row. A provider that explicitly said
- *  the model takes no level hides them; one that said nothing does not, since
- *  plenty of gateways describe nothing at all — but then only the model in use
- *  shows them, so a long list stays readable. */
-function showEfforts(c: api.ModelChoice, active: boolean): boolean {
-  if (c.reasoning === false) return false;
-  return c.reasoning === true || active;
+function renderReasoning(c: api.ModelChoice | undefined): void {
+  effortSelect.replaceChildren();
+  effortControl.hidden = !c || c.kind.startsWith("copilot") || c.reasoning === false || !!activeChat()?.route?.review;
+  if (!c || effortControl.hidden) return;
+  effortSelect.add(new Option("Auto", ""));
+  const levels = new Set(effortsFor(c));
+  if (c.reasoning_effort) levels.add(c.reasoning_effort);
+  for (const level of levels) {
+    const label = level === "xhigh" ? "Extra high" : level.charAt(0).toUpperCase() + level.slice(1);
+    effortSelect.add(new Option(label, level));
+  }
+  effortSelect.value = c.reasoning_effort || "";
+  effortSelect.title = `Reasoning effort for ${c.model}. Auto uses the service default.`;
 }
+effortSelect.onchange = () => {
+  const choice = selectedChoice();
+  if (choice && !effortSelect.disabled && !effortControl.hidden) void selectModel(choice, effortSelect.value);
+};
 
-/** What the title-bar pill says. A level that was dialled in belongs there:
- *  asking a model to think hard is a standing choice, not a hidden one. */
-function pillText(): string {
-  if (!currentModel) return "no model";
-  const c = catalog.find((x) => x.model === currentModel && x.provider_id === currentProviderId);
-  const e = (c?.reasoning_effort || "").trim();
-  return e ? `${currentModel} · ${EFFORT_LABEL[e] || e}` : currentModel;
+const connectionLabels: Record<api.ProviderMode["kind"], string> = {
+  direct: "OpenAI compatible", azure: "Azure", local: "Local",
+  copilot: "GitHub Copilot", copilot_byok: "Copilot · My API",
+};
+
+function needsNewChat(c: api.ModelChoice): boolean {
+  const saved = activeChat()?.route;
+  if (saved?.review || isRunning()) return true;
+  if (!turns.length && !cur().draftTarget) return false;
+  if (!selectedChoice() || c.provider_id !== currentProviderId) return true;
+  return c.model !== currentModel && (!!saved?.grant || c.kind.startsWith("copilot") || c.kind === "azure" || c.wire === "responses");
 }
 
 function renderPicker(): void {
@@ -1284,7 +1511,7 @@ function renderPicker(): void {
   // Matching the provider name too means "openai" finds that provider's whole
   // shelf, not just models that happen to spell it out in their id.
   const list = q
-    ? catalog.filter((c) => c.model.toLowerCase().includes(q) || c.provider_name.toLowerCase().includes(q))
+    ? catalog.filter(c => [c.model, c.provider_name, connectionLabels[c.kind]].some(value => value.toLowerCase().includes(q)))
     : catalog;
   pickerList.innerHTML = "";
   if (!list.length) {
@@ -1292,119 +1519,170 @@ function renderPicker(): void {
     e.className = "picker-empty";
     e.textContent = catalog.length
       ? "No matching models"
-      : "No models enabled — turn a provider on in Settings (⚙)";
+      : "Enable a connection and a model to start chatting.";
     pickerList.appendChild(e);
     return;
   }
   let group = "";
-  list.forEach((c) => {
+  const active = selectedChoice();
+  for (const c of [...list].sort((a, b) => Number(a.kind.startsWith("copilot")) - Number(b.kind.startsWith("copilot")))) {
     if (c.provider_id !== group) {
       group = c.provider_id;
       const h = document.createElement("div");
       h.className = "picker-group";
-      h.textContent = c.provider_name;
+      const label = connectionLabels[c.kind];
+      h.textContent = c.provider_name === label ? label : `${label} · ${c.provider_name}`;
+      const provider = providers.find(p => p.id === c.provider_id);
+      const target = provider?.mode.account ? `@${provider.mode.account}` : provider?.base_url;
+      if (target && target !== c.provider_name) {
+        const detail = document.createElement("span");
+        detail.textContent = target;
+        h.append(detail);
+      }
       pickerList.appendChild(h);
     }
-    const active = c.model === currentModel && c.provider_id === currentProviderId;
-    const it = document.createElement("div");
-    it.className = "picker-item mdl" + (active ? " active" : "");
-
-    const top = document.createElement("div");
-    top.className = "mdl-top";
+    const it = document.createElement("button");
+    it.type = "button";
+    it.className = "picker-item mdl" + (active === c ? " active" : "");
+    it.setAttribute("aria-pressed", String(active === c));
     const name = document.createElement("span");
     name.className = "mdl-name";
     name.textContent = c.model;
-    const win = document.createElement("span");
-    // A guessed window is dimmed: it is the global fallback, not something the
-    // provider actually promised, and compaction fires off the number shown.
-    win.className = "mdl-win" + (c.window_known ? "" : " guess");
-    win.textContent = fmtTokens(c.context_window);
-    win.title = c.window_known
-      ? `Context window: ${c.context_window.toLocaleString()} tokens`
-      : `No window advertised for this model — using the ${c.context_window.toLocaleString()} token default. Set one in Settings.`;
-    top.append(name, win);
-    it.appendChild(top);
-
-    if (showEfforts(c, active)) {
-      const row = document.createElement("div");
-      row.className = "mdl-efforts";
-      const chosen = (c.reasoning_effort || "").trim();
-      [""].concat(effortsFor(c)).forEach((e) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "eff" + (e === chosen ? " on" : "");
-        b.textContent = e ? EFFORT_LABEL[e] || e : "auto";
-        b.title = e
-          ? `Ask this model to think at "${e}"`
-          : "Send no reasoning level — whatever the provider defaults to";
-        // Tuning the level keeps the picker open: dialling effort and picking
-        // a model are different intentions.
-        b.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          void selectModel(c, e, true);
-        });
-        row.appendChild(b);
-      });
-      it.appendChild(row);
+    it.append(name);
+    it.title = `${c.provider_name} · ${c.model}`;
+    const fresh = active !== c && needsNewChat(c);
+    it.setAttribute("aria-label", `${c.provider_name}, ${c.model}${fresh ? ", start a new chat" : ""}`);
+    if (fresh) {
+      const note = document.createElement("span");
+      note.className = "mdl-new";
+      note.textContent = "Start new chat";
+      it.append(note);
     }
-
-    it.addEventListener("click", () => void selectModel(c));
+    it.onclick = () => {
+      if (c === selectedChoice()) {
+        closePicker();
+        modelPill.focus();
+      } else if (fresh) {
+        closePicker();
+        void newChat(undefined, c);
+      } else if (needsNewChat(c)) {
+        renderPicker();
+        pickerInput.focus();
+      } else void selectModel(c);
+    };
     pickerList.appendChild(it);
-  });
+  }
 }
 function openPicker(): void {
+  if (pickerMenu.inert) return;
+  usageDetails.hidePopover();
+  closeSlash();
+  closeRowMenu();
+  if (!catalog.length && !currentModel) {
+    void openSettings();
+    return;
+  }
   pickerInput.value = "";
   renderPicker();
   pickerMenu.hidden = false;
+  modelPill.setAttribute("aria-expanded", "true");
   pickerInput.focus();
 }
 function closePicker(): void {
   pickerMenu.hidden = true;
+  modelPill.setAttribute("aria-expanded", "false");
 }
 /// Point the app at a model, optionally setting the reasoning level to ask it
 /// for. `effort` is only written when passed, so plain model switching never
 /// disturbs a level that was already dialled in.
-async function selectModel(c: api.ModelChoice, effort?: string, keepOpen = false): Promise<void> {
+async function selectModel(c: api.ModelChoice, effort?: string): Promise<void> {
+  if (pickerMenu.inert) return;
+  pickerMenu.inert = true;
+  updateInputState();
+  const sid = currentSession;
+  let changed = false;
   try {
+    const target = destination(c);
     const cfg = await api.getConfig();
-    cfg.model = c.model;
-    // Carry the provider: the same model id can be served by more than one, so
-    // the backend must not have to guess which connection was meant.
-    cfg.provider_id = c.provider_id;
+    if (sid !== currentSession) return;
     if (effort !== undefined) {
+      // Effort belongs to one model on one connection. Changing it must not
+      // rebind this chat or change the default model for other chats.
       const p = (cfg.providers || []).find((x) => x.id === c.provider_id);
-      if (p) metaOf(p, c.model).reasoning_effort = effort || null;
+      if (c !== selectedChoice() || !p || p.mode.revision !== target.mode.revision || !p.models.includes(c.model)) {
+        throw new Error("The connection changed. Choose a model again before setting reasoning effort.");
+      }
+      const meta = p.model_meta ?? {};
+      const old = Object.hasOwn(meta, c.model) ? meta[c.model] : {};
+      p.model_meta = { ...meta, [c.model]: { ...old, reasoning_effort: effort || null } };
+    } else {
+      if (sid) {
+        await api.setSessionModel(sid, target);
+        changed = true;
+        if (ui(sid).draftTarget) ui(sid).draftTarget = target;
+        if (sid !== currentSession) return;
+        currentModel = c.model;
+        currentProviderId = c.provider_id;
+        await refreshSessions();
+      }
+      cfg.model = c.model;
+      cfg.provider_id = c.provider_id;
     }
     await api.saveConfig(cfg);
-    currentModel = c.model;
-    currentProviderId = c.provider_id;
-    // Re-read rather than patching the row: the backend is the arbiter of what
-    // actually stuck, here as everywhere else.
-    catalog = await api.listModels().catch(() => catalog);
-    modelPill.textContent = pillText();
-    sbModel.textContent = c.model;
-    sbProv.textContent = "[" + c.provider_name + "]";
-    if (currentSession) await api.setSessionModel(currentSession, c.model, c.provider_id);
-    // The budget moves with the model immediately. Compaction does not: if this
-    // model's window is smaller than what the chat is already carrying, the
-    // status bar says so and the next send deals with it — a mis-picked model
-    // must be undoable by picking the right one back.
-    await refreshCtxWindow(currentSession);
-    sbUpdate();
-    if (keepOpen) {
-      renderPicker();
-      return;
-    }
+    if (sid !== currentSession) return;
+    await syncModelState();
   } catch (e) {
-    statusText.textContent = "save failed";
-    console.error(e);
+    renderDestination();
+    notify(changed ? `Chat model changed, but the default could not be updated. ${e}` : String(e), "error");
+  } finally {
+    pickerMenu.inert = false;
+    closePicker();
+    updateInputState();
+    if (sid === currentSession && !document.querySelector("dialog[open]")) {
+      if (effort === undefined && !messageBox.hidden) input.focus();
+      else if (document.activeElement === document.body) effortSelect.focus();
+    }
   }
-  closePicker();
 }
 pickerInput.addEventListener("input", renderPicker);
 modelPill.addEventListener("click", (e) => {
   e.stopPropagation();
-  openPicker();
+  if (pickerMenu.hidden) openPicker();
+  else closePicker();
+});
+document.getElementById("manage-connections")!.onclick = () => {
+  closePicker();
+  void openSettings();
+};
+function navigateResults(event: KeyboardEvent, search: HTMLInputElement, list: HTMLElement) {
+  if (event.target instanceof HTMLSelectElement || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+  const items = Array.from(list.querySelectorAll<HTMLButtonElement>("button.picker-item"));
+  if (!items.length) return;
+  if (event.key === "Enter" && event.target === search) {
+    event.preventDefault();
+    items[0].click();
+    return;
+  }
+  if (event.target !== search && (event.key === "Home" || event.key === "End")) {
+    event.preventDefault();
+    items[event.key === "Home" ? 0 : items.length - 1].focus();
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const i = items.findIndex(item => item === event.target);
+  const j = event.key === "ArrowDown" ? i + 1 : i === -1 ? items.length - 1 : i - 1;
+  (items[j] ?? search).focus();
+}
+pickerMenu.onkeydown = ev => {
+  if (ev.key === "Escape") {
+    ev.preventDefault();
+    closePicker();
+    modelPill.focus();
+  } else navigateResults(ev, pickerInput, pickerList);
+};
+document.getElementById("picker")!.addEventListener("focusout", ev => {
+  if (ev.relatedTarget instanceof Node && !document.getElementById("picker")!.contains(ev.relatedTarget)) closePicker();
 });
 document.addEventListener("click", (e) => {
   const t = e.target as HTMLElement;
@@ -1413,22 +1691,34 @@ document.addEventListener("click", (e) => {
 });
 
 // ---------- image paste + run summary ----------
-let attachments: { url: string; name: string }[] = [];
+function restoreDraft(): void {
+  input.value = cur().draft;
+  closeSlash();
+  renderAttachments();
+  autoGrow();
+  updateInputState();
+}
 
 function renderAttachments(): void {
+  const attachments = cur().images;
   const box = document.getElementById("attachments") as HTMLElement;
   box.innerHTML = "";
   attachments.forEach((a, i) => {
     const t = document.createElement("div");
     t.className = "att";
-    t.style.backgroundImage = `url(${a.url})`;
+    if (a.url) t.style.backgroundImage = `url(${a.url})`;
+    else t.textContent = a.reading ? "Reading…" : "Failed";
     t.title = a.name;
     const x = document.createElement("button");
     x.className = "att-x";
+    x.setAttribute("aria-label", `Remove ${a.name}`);
     x.textContent = "×";
     x.addEventListener("click", () => {
       attachments.splice(i, 1);
+      a.reading?.abort();
+      rememberDraft();
       renderAttachments();
+      updateInputState();
     });
     t.appendChild(x);
     box.appendChild(t);
@@ -1438,51 +1728,43 @@ function renderAttachments(): void {
 
 input.addEventListener("paste", (e: ClipboardEvent) => {
   const items = e.clipboardData?.items;
-  if (!items) return;
-  let handled = false;
+  if (!items || !currentSession || input.readOnly) return;
   for (const it of items) {
-    if (it.kind !== "file") continue;
+    if (it.kind !== "file" || !it.type.startsWith("image/")) continue;
     const file = it.getAsFile();
     if (!file) continue;
-    if (file.size > 500_000) {
-      // Large file: save to workspace and reference
-      const reader = new FileReader();
-      reader.onload = () => {
-        const data = String(reader.result);
-        const isImg = file.type.startsWith("image/");
-        attachments.push({
-          url: isImg ? data : "",
-          name: file.name || "pasted file",
-        });
-        renderAttachments();
-      };
-      reader.readAsDataURL(file);
-      handled = true;
-      e.preventDefault();
-      break;
-    } else if (it.type.startsWith("image/")) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        attachments.push({ url: String(reader.result), name: file.name || "pasted image" });
-        renderAttachments();
-      };
-      reader.readAsDataURL(file);
-      handled = true;
-      e.preventDefault();
-      break;
-    } else if (it.type === "text/plain") {
-      // large text paste -> dump to file
-
-      // let text through normally for small pastes
-      break;
+    e.preventDefault();
+    if (selectedChoice()?.kind.startsWith("copilot")) {
+      notify("This Copilot connection accepts text only.", "error");
+      return;
     }
+    const chat = cur();
+    const reader = new FileReader();
+    // Reserve the slot before reading. A fast Enter must not send only the
+    // text and leave this image attached to a later message.
+    const image: Attachment = { name: file.name || "Pasted image", url: "", reading: reader };
+    chat.images.push(image);
+    rememberDraft();
+    renderAttachments();
+    updateInputState();
+    reader.onloadend = () => {
+      if (!chat.images.includes(image)) return;
+      image.reading = undefined;
+      if (typeof reader.result === "string") image.url = reader.result;
+      if (chat === cur()) {
+        renderAttachments();
+        updateInputState();
+      }
+    };
+    reader.readAsDataURL(file);
   }
-  if (handled) e.preventDefault();
 });
 
 function addSummaryCard(s: { steps: number; tools: number; stopped: boolean; error: string | null }): void {
   const t = outputTurn();
+  const source = selectedChoice();
   const bits: string[] = [`${s.steps} step${s.steps === 1 ? "" : "s"}`];
+  if (source) bits.push(`${connectionLabels[source.kind]} · ${source.provider_name}`);
   if (s.tools) bits.push(`${s.tools} tool call${s.tools === 1 ? "" : "s"}`);
   const div = document.createElement("div");
   div.className = "summary" + (s.error ? " err" : "");
@@ -1491,21 +1773,43 @@ function addSummaryCard(s: { steps: number; tools: number; stopped: boolean; err
   div.textContent = s.error
     ? `failed — ${bits.join(" · ")}`
     : `${s.stopped ? "stopped" : "done"} — ${bits.join(" · ")}`;
-  if (!s.error && s.tools > 0) {
+  const meta = sessions.find(item => item.id === currentSession);
+  if (!s.error && !s.stopped && source && !meta?.route?.review && !meta?.route?.grant
+    && !activeProject()?.scratch && providers.find(p => p.id === source.provider_id)?.mode.auth === "key") {
+    const others = catalog.filter(c => (c.provider_id !== source.provider_id || c.model !== source.model)
+      && providers.find(p => p.id === c.provider_id)?.mode.auth === "key");
+    if (others.length) {
+      const sid = currentSession;
+      const review = document.createElement("button");
+      review.type = "button";
+      review.className = "revert-btn";
+      review.textContent = "Review with…";
+      review.onclick = () => void reviewChanges(sid, others, providers, async id => {
+        await refreshSessions();
+        await loadSession(id);
+      }).catch(e => notify(String(e), "error"));
+      div.append(review);
+    }
+  }
+  if (!s.error && cur().localAction && !meta?.route?.review && !meta?.route?.grant && !protectedHost) {
     const sid = currentSession;
     const rv = document.createElement("button");
     rv.className = "revert-btn";
-    rv.textContent = "↩ revert";
-    rv.title = "Restore files to pre-run state";
+    rv.textContent = "Discard unstaged changes…";
+    rv.title = "All unstaged edits to tracked files, including edits outside this run";
     rv.addEventListener("click", () => {
       void (async () => {
         rv.disabled = true;
-        rv.textContent = "reverting…";
+        rv.textContent = "Waiting for confirmation…";
         const ok = await api.workspaceRevert(sid);
-        rv.textContent = ok ? "✓ reverted" : "↩ revert";
+        rv.textContent = ok ? "Unstaged changes discarded" : "Discard unstaged changes…";
         rv.disabled = ok;
-        notify(ok ? "Workspace reverted" : "Revert failed", ok ? "info" : "error");
-      })();
+        if (!ok) notify("Could not restore working files.", "error");
+      })().catch(e => {
+        rv.disabled = false;
+        rv.textContent = "Discard unstaged changes…";
+        notify(String(e), "error");
+      });
     });
     div.appendChild(rv);
   }
@@ -1516,7 +1820,6 @@ function addSummaryCard(s: { steps: number; tools: number; stopped: boolean; err
 // ---------- projects + sessions (left sidebar) ----------
 /// Name of the built-in bucket for work that belongs to no project. Chats there
 /// run in a scratch folder, not in whatever project was opened last.
-const DEFAULT_PROJECT = "Tasks";
 const sidebar = document.getElementById("sidebar") as HTMLElement;
 const sessList = document.getElementById("sess-list") as HTMLElement;
 const projAdd = document.getElementById("proj-add") as HTMLButtonElement;
@@ -1532,18 +1835,25 @@ const chatState: Record<string, string> = {};
 const openProjs = new Set<string>();
 
 async function pickFolder(): Promise<string | null> {
-  try {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const r: unknown = await open({ directory: true, multiple: false, title: "Choose project folder" });
-    return typeof r === "string" ? r : null;
-  } catch {
-    return null;
-  }
+  if (!api.isTauri) throw new Error("Open e for Windows to choose a project folder.");
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const r: unknown = await open({ directory: true, multiple: false, title: "Choose project folder" });
+  return typeof r === "string" ? r : null;
 }
 let pinned = localStorage.getItem("e:pin") === "1";
-pinBtn.classList.toggle("pinned", pinned);
-sidebar.classList.toggle("pinned", pinned);
-pinBtn.title = pinned ? "Unpin sidebar" : "Pin sidebar";
+const narrow = matchMedia("(max-width: 900px)");
+
+function setSidebar(open: boolean) {
+  sidebar.inert = !open;
+  sidebar.classList.toggle("open", open);
+  sideToggle.setAttribute("aria-expanded", String(open));
+  pinBtn.setAttribute("aria-pressed", String(pinned));
+  pinBtn.textContent = narrow.matches ? "Close" : pinned ? "Unpin" : "Pin";
+  pinBtn.title = `${pinBtn.textContent} sidebar`;
+  if (!document.getElementById("rightpane")!.hidden) applyPaneWidth(paneWidth);
+}
+setSidebar(pinned && !narrow.matches);
+narrow.addEventListener("change", () => setSidebar(pinned && !narrow.matches));
 
 function addStaticAssistant(content: string, reasoning = ""): Turn {
   const el = document.createElement("div");
@@ -1566,16 +1876,48 @@ function addStaticAssistant(content: string, reasoning = ""): Turn {
 }
 
 function updateChatTitle(): void {
-  const p = projects.find((x) => x.id === currentProject);
-  const s = sessions.find((x) => x.id === currentSession);
-  chatTitle.textContent = ((p ? p.name : DEFAULT_PROJECT) + " / " + (s ? s.name : "New task"));
+  const p = activeProject();
+  const s = activeChat();
+  const project = s?.detached ? "Detached" : p?.scratch ? "" : p?.name;
+  chatTitle.title = chatTitle.textContent = [project, s?.name].filter(Boolean).join(" / ");
 }
 
 function updateChatBanner(): void {
-  const p = projects.find((x) => x.id === currentProject);
-  const sess = sessions.find((x) => x.id === currentSession);
-  const el = document.getElementById("chat-banner");
-  if (el) el.textContent = ((p ? p.name : DEFAULT_PROJECT) + " / " + (sess ? sess.name : "New task"));
+  const banner = document.getElementById("chat-banner")!;
+  const chat = activeChat();
+  const choice = selectedChoice();
+  banner.replaceChildren();
+  function show(message: string, label: string, action: () => void) {
+    const b = document.createElement("button");
+    b.className = "text-btn";
+    b.textContent = label;
+    b.onclick = action;
+    banner.append(message, b);
+  }
+  if (chat?.route?.review) {
+    const link = chat.route.review;
+    const state = cur().reviewCurrent;
+    const note = state == null ? "Read-only review" : state ? "Matched when opened" : "Out of date or source unavailable";
+    const source = sessions.find(s => s.id === link.source);
+    if (source) show(`Review of ${link.head.slice(0, 10)} · ${note}`, "Back to source", () => void loadSession(link.source));
+    else banner.textContent = "Read-only review · Source unavailable";
+  } else if (needsProtectedMode()) {
+    show(restartNeeded ? "Restart e to turn on Protected mode." : "This chat needs Protected mode.", "Run settings", () => void openSettings("run"));
+  } else if (choice && setupStep) {
+    const { message, action } = setupStep;
+    switch (action) {
+      case "folder": show(message, "Open folder…", () => void openFolder()); break;
+      case "access": show(message, "Project access", () => void openSettings("access")); break;
+      case "tools": show(message, "Agent tools", () => void openSettings("tools")); break;
+      case "connection": show(message, "Setup details", () => void openSettings("connections", undefined, choice.provider_id)); break;
+      case "new": show(message, "New chat", () => void newChat()); break;
+      case "retry": show(message, "Check again", renderDestination); break;
+      default: banner.textContent = message;
+    }
+  } else if (!choice && turns.length && !isRunning()) {
+    show("This chat has no usable connection. Its history hasn’t moved.", "Manage connections", () => void openSettings());
+  }
+  banner.hidden = !banner.childNodes.length;
 }
 
 /// Seed context size for a chat we have never run in this app session. The
@@ -1583,7 +1925,10 @@ function updateChatBanner(): void {
 /// restored history would sail past the window before we ever measured it.
 function seedContextEstimate(sid: string, estimate: number): void {
   const s = ui(sid);
-  if (!s.ctxIn) s.ctxIn = estimate || 0;
+  if (!s.ctxIn && estimate > 0) {
+    s.ctxIn = estimate;
+    s.contextEstimate = estimate;
+  }
 }
 
 function renderHistory(messages: { role: string; content: string; reasoning?: string; error?: string }[]): void {
@@ -1621,6 +1966,15 @@ function openRowMenu(anchor: HTMLElement, owner: HTMLElement, items: RowMenuItem
   closeRowMenu();
   const menu = document.createElement("div");
   menu.className = "row-menu";
+  menu.onkeydown = ev => {
+    const buttons = Array.from(menu.querySelectorAll("button"));
+    const i = buttons.findIndex(button => button === ev.target);
+    if (i < 0 || !["ArrowUp", "ArrowDown", "Home", "End"].includes(ev.key)) return;
+    ev.preventDefault();
+    const index = ev.key === "Home" ? 0 : ev.key === "End" ? buttons.length - 1
+      : (i + (ev.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[index].focus();
+  };
   for (const it of items) {
     const b = document.createElement("button");
     b.type = "button";
@@ -1628,6 +1982,7 @@ function openRowMenu(anchor: HTMLElement, owner: HTMLElement, items: RowMenuItem
     b.textContent = it.label;
     b.addEventListener("click", (e) => {
       e.stopPropagation();
+      anchor.focus({ preventScroll: true });
       closeRowMenu();
       it.run();
     });
@@ -1644,6 +1999,7 @@ function openRowMenu(anchor: HTMLElement, owner: HTMLElement, items: RowMenuItem
   const h = menu.offsetHeight;
   menu.style.left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)) + "px";
   menu.style.top = (r.bottom + 4 + h > window.innerHeight ? Math.max(8, r.top - 4 - h) : r.bottom + 4) + "px";
+  menu.querySelector("button")?.focus();
 }
 
 document.addEventListener("click", (e) => {
@@ -1655,6 +2011,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && rowMenu) {
     e.preventDefault();
     e.stopPropagation();
+    rowMenuOwner?.querySelector<HTMLButtonElement>(".more")?.focus();
     closeRowMenu();
   }
 }, true);
@@ -1662,66 +2019,65 @@ window.addEventListener("resize", closeRowMenu);
 sessList.addEventListener("scroll", closeRowMenu);
 
 function renderSessions(): void {
+  const focused = document.activeElement instanceof HTMLElement && sessList.contains(document.activeElement)
+    ? document.activeElement.dataset.control : undefined;
+  const pending = sessions.filter(s => s.id !== currentSession && ui(s.id).approval);
+  waitingChat.hidden = !pending.length;
+  waitingChat.textContent = `${pending.length} other ${pending.length === 1 ? "chat needs" : "chats need"} approval`;
+  waitingChat.title = pending.map(s => s.name).join("\n");
+  waitingChat.onclick = () => { if (pending[0]) void loadSession(pending[0].id); };
   closeRowMenu();
   sessList.innerHTML = "";
   projects.forEach((p) => {
     const open = openProjs.has(p.id);
     const row = document.createElement("div");
     row.className = "sess-item proj-folder" + (p.id === currentProject ? " active" : "");
-    const lab = document.createElement("span");
+    const lab = document.createElement("button");
     lab.className = "sess-label";
+    lab.dataset.control = `project:${p.id}`;
     lab.textContent = (open ? "▾ " : "▸ ") + (p.name || p.id);
+    lab.setAttribute("aria-expanded", String(open));
     const padd = document.createElement("button");
     padd.className = "sess-act add";
+    padd.dataset.control = `new:${p.id}`;
     padd.textContent = "+";
-    padd.title = "New chat in this project";
+    padd.title = `New chat in ${p.name}`;
+    padd.setAttribute("aria-label", padd.title);
     const pmore = document.createElement("button");
     pmore.className = "sess-act more";
+    pmore.dataset.control = `project-menu:${p.id}`;
     pmore.textContent = "⋯";
-    pmore.title = "More";
+    pmore.title = `More actions for ${p.name}`;
+    pmore.setAttribute("aria-label", pmore.title);
     row.append(lab, padd, pmore);
     padd.addEventListener("click", (e) => {
       e.stopPropagation();
-      void (async () => {
-        openProjs.add(p.id);
-        const meta = await api.newSession("", undefined, currentModel, currentProviderId, p.id);
-        await refreshSessions();
-        if (meta.id) await loadSession(meta.id);
-      })();
+      void newChat(p.id);
     });
     pmore.addEventListener("click", (e) => {
       e.stopPropagation();
       openRowMenu(pmore, row, [
-        { label: "Rename", run: () => openRenameModal(p.id, p.name || p.id, p.workspace || "") },
+        { label: "Edit project…", run: () => openRenameModal(p.id, p.name || p.id, p.workspace || "") },
         // Chats orphaned by any other deletion fall back to the scratch project,
         // so it gets no Close entry at all rather than one that quietly fails.
         ...(p.scratch
           ? []
           : [{
-              label: "Close",
+              label: "Close project…",
               danger: true,
               run: () => void (async () => {
-                if (!(await confirmModal("Close project \"" + p.name + "\"? Its chats are kept and move to the remaining folder."))) return;
-                await api.projectRemove(p.id);
+                if (!(await confirmModal("Its chats stay on this PC and keep their original working folders.", `Close ${p.name}?`, "Close project", "Cancel"))) return;
+                if (!await api.projectRemove(p.id)) throw new Error("The project could not be closed. Check the project list.");
                 await refreshSessions();
                 if (currentSession) await loadSession(currentSession);
-              })(),
+              })().catch(e => notify(String(e), "error")),
             }]),
       ]);
     });
-    row.addEventListener("click", () => {
-      void (async () => {
-        if (openProjs.has(p.id)) openProjs.delete(p.id);
-        else openProjs.add(p.id);
-        if (p.id !== currentProject) {
-          currentProject = p.id;
-          // Awaited: a new chat is created in whatever project the backend
-          // thinks is current, so the switch has to land before that can run.
-          await api.switchProject(p.id);
-        }
-        renderSessions();
-        await updateWorkspaceLabel();
-      })();
+    lab.addEventListener("click", () => {
+      if (open) openProjs.delete(p.id);
+      else openProjs.add(p.id);
+      renderSessions();
     });
     sessList.appendChild(row);
     if (!open) return;
@@ -1730,13 +2086,15 @@ function renderSessions(): void {
       .forEach((s) => {
         const c = document.createElement("div");
         c.className = "sess-item sub" + (s.id === currentSession ? " active" : "");
-        const st = chatState[s.id] || s.state || "idle";
+        const st = ui(s.id).approval ? "awaiting" : chatState[s.id] || s.state || "idle";
         const dot = document.createElement("span");
         dot.className = "sess-dot " + st;
         dot.title = st;
-        const label = document.createElement("span");
+        const label = document.createElement("button");
         label.className = "sess-label";
-        label.textContent = s.name;
+        label.dataset.control = `chat:${s.id}`;
+        label.textContent = st === "awaiting" ? `Approval: ${s.name}` : s.name;
+        if (s.id === currentSession) label.setAttribute("aria-current", "true");
         // A detached chat sits under this project but runs somewhere else, so
         // say where rather than letting the folder it is filed under imply it.
         label.title = s.detached
@@ -1744,25 +2102,37 @@ function renderSessions(): void {
           : "Open: " + s.name;
         const more = document.createElement("button");
         more.className = "sess-act more";
+        more.dataset.control = `chat-menu:${s.id}`;
         more.textContent = "⋯";
-        more.title = "More";
+        more.title = `More actions for ${s.name}`;
+        more.setAttribute("aria-label", more.title);
         c.append(dot, label, more);
         label.addEventListener("click", () => void loadSession(s.id));
         more.addEventListener("click", (e) => {
           e.stopPropagation();
           openRowMenu(more, c, [
             { label: "Rename", run: () => openChatRename(s.id, s.name) },
-            { label: "Fork", run: () => void (async () => { await api.forkSession(s.id); await refreshSessions(); })() },
+            { label: "Fork", run: () => void (async () => {
+              const fork = await api.forkSession(s.id);
+              await refreshSessions();
+              await loadSession(fork.id);
+            })().catch(e => notify(String(e), "error")) },
             {
-              label: "Close",
+              label: "Delete chat…",
               danger: true,
               run: () => void (async () => {
-                const cleanup = s.managed_worktree
-                  ? " Its history and Git worktree, including uncommitted changes, are deleted."
-                  : " Its history is deleted.";
-                if (!(await confirmModal("Close chat \"" + s.name + "\"?" + cleanup))) return;
+                if (ui(s.id).running || ui(s.id).sending) {
+                  notify("Stop this chat before deleting it.", "error");
+                  return;
+                }
+                const worktree = s.managed_worktree ? s.workspace : undefined;
+                const cleanup = worktree
+                  ? `Delete this chat’s history and its working copy, including uncommitted changes?\n\n${worktree}`
+                  : "This permanently deletes this chat’s history. Project files are kept.";
+                if (!await confirmModal(cleanup, `Delete “${s.name}”?`, worktree ? "Delete chat and working copy" : "Delete chat", "Cancel")) return;
                 const wasCurrent = s.id === currentSession;
-                await api.deleteSession(s.id);
+                await api.deleteSession(s.id, worktree);
+                for (const image of ui(s.id).images.splice(0)) image.reading?.abort();
                 chatUI.delete(s.id);
                 delete chatState[s.id];
                 // A chat's terminals must not outlive it: the shells would keep
@@ -1771,31 +2141,41 @@ function renderSessions(): void {
                 await refreshSessions();
                 if (wasCurrent && currentSession) await loadSession(currentSession);
                 else if (wasCurrent) {
+                  restoreDraft();
                   renderHistory([]);
+                  updateChatTitle();
                   applyChatUI();
                 }
-              })(),
+              })().catch(async e => {
+                notify(String(e), "error");
+                await refreshSessions().catch(err => notify(`Could not reload chats: ${err}`, "error"));
+              }),
             },
           ]);
         });
         sessList.appendChild(c);
       });
   });
+  if (focused) Array.from(sessList.querySelectorAll("button"))
+    .find(item => item.dataset.control === focused)?.focus({ preventScroll: true });
 }
 
 async function refreshSessions(): Promise<void> {
+  const request = ++sessionRefresh;
   const [r, pr] = await Promise.all([api.listSessions(), api.listProjects()]);
+  if (request !== sessionRefresh) return;
   sessions = r.sessions;
   const previous = currentSession;
-  currentSession = r.current;
+  if (!sessions.some(s => s.id === previous)) currentSession = r.current;
   projects = pr.projects;
-  currentProject = pr.current;
-  if (currentProject) openProjs.add(currentProject);
+  currentProject = activeChat()?.project || pr.current;
+  if (currentProject && (previous !== currentSession || !openProjs.size && !previous)) openProjs.add(currentProject);
   // This is the other place the visible chat can change (boot, or a chat being
   // deleted out from under the current one), so the pane has to follow it here
   // as well as in `loadSession` — otherwise the tab strip keeps showing the
   // previous chat's tabs.
   if (previous !== currentSession) {
+    restoreDraft();
     renderPaneTabs();
     notifyPaneShown();
     if (currentSession) emitChatEvent({ type: "chat_switch", sid: currentSession, previous });
@@ -1837,53 +2217,86 @@ async function refreshSessions(): Promise<void> {
 
   renderSessions();
   if (currentSession) renderActivity();
+  updateChatTitle();
   await updateWorkspaceLabel();
 }
 
-/// Footer line telling the user where the current project's chats run. Kept
-/// separate from `refreshSessions` so switching projects can update it without
-/// also re-expanding folders the user just collapsed.
+/// The working folder belongs to this chat, not the last project expanded.
 async function updateWorkspaceLabel(): Promise<void> {
-  const chat = sessions.find((x) => x.id === currentSession);
-  // A detached chat runs outside its project's folder, so showing the project's
-  // path here would answer "where does my work happen" with the wrong folder.
-  if (chat && chat.detached && chat.workspace) {
-    sbWs.textContent = chat.workspace;
-    sbWs.classList.toggle("missing", !(await api.pathIsDir(chat.workspace)));
-    sbWs.title = `This chat runs here, outside any project: ${chat.workspace}`;
+  const chat = activeChat();
+  const ws = activeWorkspace();
+  const scratch = !!activeProject()?.scratch && !chat?.detached;
+  const label = chat?.managed_worktree ? "Worktree" : chat?.detached ? "Detached" : "";
+  sbWs.textContent = scratch || !ws ? "Open folder…" : [label, ws].filter(Boolean).join(" · ");
+  sbWs.title = scratch ? "Open a project folder" : ws;
+  sbWs.onclick = () => {
+    if (scratch || !ws) void openFolder();
+    else if (sidebar.inert) openSessions();
+    else setSidebar(false);
+  };
+  sbWs.classList.remove("missing");
+  const ok = !ws || scratch || await api.pathIsDir(ws);
+  if (chat !== activeChat() || ws !== activeWorkspace()) return;
+  sbWs.classList.toggle("missing", !ok && !scratch);
+  if (!ok) {
+    sbWs.textContent = `Folder not found · ${ws}`;
+    sbWs.title = `Folder not found: ${ws}. Choose Edit project in the project menu to change it.`;
+  }
+}
+
+let sessionRefresh = 0;
+let loadingSession = 0;
+let creatingChat = false;
+async function newChat(project = activeProject()?.id, choice = selectedChoice()): Promise<void> {
+  if (creatingChat) return;
+  if (!api.isTauri) {
+    notify("Open e for Windows to create a chat.", "error");
     return;
   }
-  const p0 = projects.find((x) => x.id === currentProject);
-  const ws = p0 && p0.workspace ? p0.workspace : "";
-  // The scratch area does have a folder, but showing its path would imply a
-  // project that isn't there. Say what it means and keep the path in the title.
-  const scratch = !!(p0 && p0.scratch);
-  sbWs.textContent = scratch ? "no project folder" : ws || ".";
-  // Flag a missing folder here rather than letting every tool call fail on it.
-  const ok = ws ? await api.pathIsDir(ws) : true;
-  sbWs.classList.toggle("missing", !ok && !scratch);
-  sbWs.title = scratch
-    ? `One-off work, outside any project. Scratch folder: ${ws}`
-    : ok
-      ? ws
-      : `Folder not found: ${ws} — open the project's ⋯ menu and rename it to pick another`;
+  creatingChat = true;
+  try {
+    const meta = await api.newSession("", undefined, choice?.model, choice?.provider_id, project);
+    await refreshSessions();
+    await loadSession(meta.id);
+  } catch (e) {
+    notify("Could not start a chat: " + String(e), "error");
+  } finally {
+    creatingChat = false;
+  }
 }
 
 async function loadSession(id: string): Promise<void> {
-  const s0 = sessions.find((x) => x.id === id);
-  if (s0) {
-    const proj = s0.project;
-    if (proj) {
-      openProjs.add(proj);
-      if (proj !== currentProject) {
-        currentProject = proj;
-        void api.switchProject(proj);
-      }
+  const request = ++loadingSession;
+  ++sessionRefresh;
+  composer.inert = true;
+  closePicker();
+  usageDetails.hidePopover();
+  try {
+    const g = await api.getSession(id);
+    if (request !== loadingSession) return;
+    if (!await api.switchSession(id)) throw new Error("Chat no longer available.");
+    if (request !== loadingSession) return;
+    await showSession(id, g);
+  } catch (e) {
+    if (request !== loadingSession) return;
+    notify(`Could not open chat: ${e}`, "error");
+    restoreDraft();
+  } finally {
+    if (request === loadingSession) {
+      composer.inert = false;
+      if (!messageBox.hidden && !input.readOnly && !document.querySelector("dialog[open]")) input.focus();
     }
   }
-  await api.switchSession(id);
+}
+
+async function showSession(id: string, g: Awaited<ReturnType<typeof api.getSession>>): Promise<void> {
+  const project = sessions.find(x => x.id === id)?.project;
+  if (project) openProjs.add(project);
   const previous = currentSession;
   currentSession = id;
+  if (project) currentProject = project;
+  updateChatTitle();
+  const folder = updateWorkspaceLabel();
   // The pane belongs to the chat, so it has to swap before anything else can
   // render against it — a tab left from the previous chat is a terminal
   // pointing at the previous project's folder.
@@ -1894,16 +2307,15 @@ async function loadSession(id: string): Promise<void> {
     seenChats.add(id);
     emitChatEvent({ type: "chat_open", sid: id });
   }
-  const g = await api.getSession(id);
-  await applySessionModel(g.model, g.provider);
   renderHistory(g.messages);
   seedContextEstimate(id, g.context_estimate);
 
   // Trust the backend about whether this chat is actually running; the UI's own
   // flag can be stale if a run finished while we were looking elsewhere.
   const s = ui(id);
-  s.running = !!g.running;
-  if (!s.running) {
+  s.reviewCurrent = g.review_current;
+  s.running = s.sending || !!g.running;
+  if (!s.running && !s.approval) {
     s.startedAt = 0;
     s.activityText = "";
     s.activityStep = "";
@@ -1923,60 +2335,64 @@ async function loadSession(id: string): Promise<void> {
     scrollBottom();
   }
   chatState[id] = s.running ? "busy" : chatState[id] === "error" || s.errored ? "error" : "idle";
-
-  // Input carries the draft of the chat you're leaving, not the one you enter.
-  input.value = "";
-  autoGrow();
+  restoreDraft();
+  await Promise.all([applySessionModel(g.model, g.provider), folder]);
+  if (currentSession !== id) return;
   closeSessions();
   await refreshSessions();
+  if (currentSession !== id) return;
   applyChatUI();
   updateChatTitle();
-  updateChatBanner();
 }
 
 function openSessions(): void {
-  void refreshSessions();
-  sidebar.classList.add("open");
+  setSidebar(true);
+  void refreshSessions().catch(e => notify(String(e), "error"));
 }
 function closeSessions(): void {
-  // A pinned sidebar stays put — switching chats, starting a new one or opening
-  // a project used to close it regardless of the pin.
-  if (pinned) return;
-  sidebar.classList.remove("open");
+  if (!pinned || narrow.matches) setSidebar(false);
 }
 
-document.getElementById("mark")!.addEventListener("click", (e) => {
+sideToggle.addEventListener("click", (e) => {
   e.stopPropagation();
-  if (sidebar.classList.contains("open")) closeSessions();
-  else openSessions();
+  if (sidebar.inert) {
+    openSessions();
+    if (!e.detail) document.getElementById("sess-search")!.focus();
+  } else setSidebar(false);
 });
 pinBtn.addEventListener("click", () => {
+  if (narrow.matches) {
+    setSidebar(false);
+    sideToggle.focus();
+    return;
+  }
   pinned = !pinned;
   localStorage.setItem("e:pin", pinned ? "1" : "0");
-  pinBtn.classList.toggle("pinned", pinned);
-  sidebar.classList.toggle("pinned", pinned);
-  pinBtn.title = pinned ? "Unpin sidebar" : "Pin sidebar";
-  if (pinned) openSessions();
-  else closeSessions();
+  setSidebar(true);
 });
-sidebar.addEventListener("mouseleave", () => {
-  // Reaching for a row's `⋯` menu means leaving the sidebar, which used to
-  // slam it shut under the menu that was just opened.
-  if (!pinned && !rowMenu) closeSessions();
+document.addEventListener("pointerdown", ev => {
+  if (!(ev.target as HTMLElement).closest("#sidebar, #mark, #sb-ws, .row-menu, dialog")) closeSessions();
 });
+sidebar.onkeydown = ev => {
+  if (ev.key === "Escape") {
+    setSidebar(false);
+    sideToggle.focus();
+  }
+};
 projAdd.addEventListener("click", () => openProjModal());
+document.getElementById("btn-search")!.onclick = document.getElementById("sess-search")!.onclick = () => toggleKpal(true);
 
 // ---------- slash command popup ----------
 type SlashCmd = { name: string; desc: string };
 
 const BUILTIN_SLASH: SlashCmd[] = [
-  { name: "/new", desc: "new conversation" },
-  { name: "/model", desc: "switch model" },
-  { name: "/settings", desc: "open settings" },
+  { name: "/new", desc: "New chat · Ctrl+N" },
+  { name: "/model", desc: "Choose model · Ctrl+M" },
+  { name: "/settings", desc: "Open settings · Ctrl+," },
   { name: "/extensions", desc: "plugins, skills and MCP servers" },
   { name: "/reload", desc: "re-read plugins, skills and MCP servers" },
   { name: "/yolo", desc: "toggle auto-approval of risky tools" },
-  { name: "/sandbox", desc: "toggle MXC sandboxing of commands" },
+  { name: "/sandbox", desc: "Toggle the Windows sandbox" },
   { name: "/help", desc: "list commands" },
 ];
 
@@ -2052,6 +2468,7 @@ function completeSlash(): void {
   const c = slashMatches[slashSel];
   if (!c) return;
   input.value = c.name;
+  rememberDraft();
   closeSlash();
   autoGrow();
   updateInputState();
@@ -2061,6 +2478,7 @@ function pickSlash(): void {
   const c = slashMatches[slashSel];
   if (!c) return;
   input.value = "";
+  rememberDraft();
   closeSlash();
   autoGrow();
   updateInputState();
@@ -2069,11 +2487,13 @@ function pickSlash(): void {
 
 // ---------- input wiring ----------
 input.addEventListener("input", () => {
+  rememberDraft();
   autoGrow();
   updateInputState();
   refreshSlash();
 });
 input.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
   // The popup claims its keys first: otherwise Enter would send the raw "/text"
   // as a message and Escape would cancel the run instead of closing the list.
   if (!slashMenu.hidden) {
@@ -2102,14 +2522,7 @@ input.addEventListener("keydown", (e) => {
   // chat as soon as it winds down.
   if (e.key === "Enter" && e.ctrlKey && isRunning()) {
     e.preventDefault();
-    const t = input.value.trim();
-    if (!t) return;
-    const s = cur();
-    s.queued = t;
-    input.value = "";
-    autoGrow();
-    renderQueued();
-    void stopCurrent();
+    void doSend(true);
     return;
   }
   if (e.key === "Enter" && !e.shiftKey) {
@@ -2123,11 +2536,22 @@ input.addEventListener("keydown", (e) => {
   }
 });
 
-async function stopCurrent(): Promise<void> {
+function stopFailed(sid: string, error: unknown) {
+  const s = ui(sid);
+  s.stopping = false;
+  unqueue(s);
+  s.activityText = "Could not stop. Try again.";
+  if (currentSession === sid) applyChatUI();
+  notify(`Could not stop “${sessionName(sid)}”: ${error}`, "error");
+}
+
+async function stopCurrent(steer = false): Promise<void> {
   if (!currentSession) return;
   const sid = currentSession;
   const s = ui(sid);
   if (!s.running) return;
+  if (!steer) unqueue(s);
+  if (s.stopping) return;
   if (s.approval) {
     // A run parked on an approval prompt is waiting on the user, not the model.
     resolveApproval(false);
@@ -2142,13 +2566,21 @@ async function stopCurrent(): Promise<void> {
   // retry wait shows nothing at all — the button looks broken while it works.
   s.retry = null;
   renderActivity();
-  const ok = await api.cancelRun(sid);
+  updateInputState();
+  let ok: boolean;
+  try {
+    ok = await api.cancelRun(sid);
+  } catch (e) {
+    stopFailed(sid, e);
+    return;
+  }
   if (ok || s.sending || !s.stopping) return;
   // Backend has no run for this chat and none is on its way: our flag was stale.
   s.stopping = false;
   s.running = false;
   s.startedAt = 0;
   chatState[sid] = "idle";
+  unqueue(s);
   renderSessions();
   if (sid === currentSession) applyChatUI();
 }
@@ -2156,7 +2588,7 @@ async function stopCurrent(): Promise<void> {
 /// Undo a run the user stopped before the backend ever accepted it. No `done`
 /// event is coming for a run that never started, so everything that event would
 /// have settled has to be settled here.
-function abortBeforeStart(sid: string, text: string): void {
+function abortBeforeStart(sid: string, message: Outgoing): void {
   const s = ui(sid);
   s.stopping = false;
   s.running = false;
@@ -2168,33 +2600,19 @@ function abortBeforeStart(sid: string, text: string): void {
   chatState[sid] = "idle";
   renderSessions();
 
-  const onScreen = sid === currentSession;
-  if (onScreen) {
-    // The message never reached the model or the stored history, so leaving its
-    // bubble on screen would show a turn that vanishes on the next reload.
-    const t = lastTurn();
-    if (t && t.role === "user" && t.raw === text) {
-      t.el.remove();
-      turns.pop();
-    }
-    // Hand the text back rather than swallowing it — unless something is
-    // already waiting to be typed or sent.
-    if (!s.queued && !input.value.trim()) {
-      input.value = text;
-      autoGrow();
-    }
-    updateEmpty();
+  if (sid === currentSession) removeUnsentTurn(message.text);
+  if (s.queued) flushQueued(sid);
+  else {
+    returnToDraft(s, message);
+    if (sid === currentSession) applyChatUI();
   }
+}
 
-  // Ctrl+Enter steers by queueing the replacement and stopping the run; with no
-  // `done` event to flush it, that message would sit in the chip forever.
-  const q = s.queued;
-  if (q) {
-    s.queued = "";
-    if (onScreen) renderQueued();
-    setTimeout(() => void startRun(sid, q), 10);
-  } else if (onScreen) {
-    applyChatUI();
+function removeUnsentTurn(text: string) {
+  const t = lastTurn();
+  if (t?.role === "user" && t.raw === text) {
+    t.el.remove();
+    turns.pop();
   }
 }
 
@@ -2202,414 +2620,366 @@ sendBtn.addEventListener("click", () => {
   if (isRunning()) void stopCurrent();
   else void doSend();
 });
-document.getElementById("btn-clear")!.addEventListener("click", (e) => {
-  e.stopPropagation();
-  openSessions();
-});
+document.getElementById("btn-new")!.onclick = () => void newChat();
 
-// ---------- settings (a shelf of providers, not one "active" one) ----------
-// Settings decides what is *available*: which providers are on, and which of
-// their models are on. Which one a chat runs is picked from the model pill,
-// so there is nothing here to mistake for "the active provider".
-const overlay = document.createElement("div");
-overlay.className = "overlay";
+// ---------- settings ----------
+type SettingsPage = "connections" | "tools" | "access" | "run" | "extensions";
+const sections: [SettingsPage, string][] = [
+  ["connections", "Connections"], ["tools", "Agent tools"], ["access", "Project access"],
+  ["run", "Run settings"], ["extensions", "Extensions"],
+];
+const overlay = document.createElement("dialog");
+overlay.className = "settings modal";
+overlay.setAttribute("aria-labelledby", "settings-title");
 overlay.innerHTML = `
-  <div class="modal">
-    <h3>Settings</h3>
-    <div class="field">
-      <label>Providers</label>
-      <p class="note prov-help">Every enabled model from every enabled provider shows up together in the model picker — click the model name in the title bar to switch.</p>
-      <div id="provlist"></div>
-      <div class="prov-row"><button id="cfg-addprov" type="button">+ New provider</button></div>
-    </div>
-    <div id="prov-edit" class="prov-edit" hidden>
-      <div class="field"><label>Name</label><input id="cfg-pname" spellcheck="false"/></div>
-      <div class="field"><label>API base URL</label><input id="cfg-base" spellcheck="false" placeholder="https://host/v1"/></div>
-      <div class="field"><label>API key</label><input id="cfg-key" type="password" spellcheck="false"/></div>
-      <div class="field"><label>Context window (tokens)</label><input id="cfg-ctxwin" type="number" step="1000" min="0" placeholder="1000000"/></div>
-      <div class="field">
-        <label>Models <span id="cfg-mcount" class="prov-count"></span></label>
-        <div class="model-tools">
-          <input id="cfg-mfilter" placeholder="Filter…" spellcheck="false"/>
-          <button id="cfg-refresh" type="button" title="Fetch &lt;base&gt;/models">Refresh</button>
-          <button id="cfg-mall" type="button" title="Enable every model">All</button>
-          <button id="cfg-mnone" type="button" title="Disable every model">None</button>
-        </div>
-        <div id="cfg-models" class="model-list"></div>
-        <div class="model-tools">
-          <input id="cfg-madd" placeholder="Add a model id by hand…" spellcheck="false"/>
-          <button id="cfg-maddbtn" type="button">Add</button>
-        </div>
-      </div>
-      <div class="prov-row"><button id="cfg-delprov" type="button">Delete provider</button></div>
-    </div>
-    <details class="field bhr">
-      <summary>Behavior</summary>
-            <label class="lbl">Temperature</label><input id="cfg-temp" type="number" step="0.1" min="0" max="2"/>
-      <label class="lbl">System prompt</label><textarea id="cfg-sys" rows="3"></textarea>
-      <label class="lbl cfg-check"><input id="cfg-yolo" type="checkbox"/> YOLO mode — run powershell &amp; write_file without asking</label>
-      <label class="lbl cfg-check"><input id="cfg-sandbox" type="checkbox"/> Sandbox tool execution (MXC)</label>
-      <p class="note">Commands run inside a Microsoft Execution Container: writes are fenced to the workspace and the temp directory, sensitive locations are denied, and no approval prompts appear.</p>
-      <p class="note" id="cfg-sandbox-na" hidden>Not available on this machine — Windows 11 with process containers required; approvals still apply.</p>
-      <label class="lbl cfg-check"><input id="cfg-worktrees" type="checkbox"/> Use a separate Git worktree for each new task</label>
-    </details>
-    <details class="field bhr" id="cfg-ext">
-      <summary>Extensions</summary>
-      <p class="note">Plugins, skills and MCP servers found in <code>~/.e/</code> and in this project's <code>.e/</code>. Changes apply on <b>Reload</b> — no restart.</p>
-      <div id="ext-body"></div>
-      <div class="prov-row"><button id="cfg-extreload" type="button">Reload extensions</button></div>
-    </details>
-    <p class="note">Settings are stored in <code>~/.e/config.json</code>; API keys are stored in Windows Credential Manager. &ldquo;Refresh&rdquo; fetches <code>&lt;base&gt;/models</code>.</p>
-    <div class="modal-actions">
-      <button id="cfg-cancel">Cancel</button>
-      <button id="cfg-save" class="primary">Save</button>
-    </div>
+  <header><h1 id="settings-title">Settings</h1><button class="icon-btn" id="cfg-close" aria-label="Close settings" title="Close settings (Esc)">×</button></header>
+  <div class="settings-layout">
+    <nav aria-label="Settings"></nav>
+    <section id="settings-body" aria-label="Settings content"></section>
   </div>`;
 document.body.appendChild(overlay);
+const el = <T extends HTMLElement = HTMLElement>(sel: string): T => overlay.querySelector<T>(sel)!;
+const settingsBody = el("#settings-body");
+const settingsNav = el("nav");
+let settingsRequest = 0;
 
-/** Settings works on a copy, so Cancel discards edits instead of half-applying. */
-let draft: ProviderItem[] = [];
-
-const el = <T extends HTMLElement>(sel: string): T => overlay.querySelector(sel) as T;
-const editing = (): ProviderItem | undefined => draft.find((p) => p.id === editingProviderId);
-
-function modelOn(p: ProviderItem, m: string): boolean {
-  return !(p.disabled_models || []).includes(m);
+async function canLeaveSettings(): Promise<boolean> {
+  if (settingsBody.querySelector('[aria-busy="true"]:not(#prov-edit), #prov-edit #cfg-cancel:disabled')) return false;
+  return !settingsBody.querySelector('[data-dirty="true"]')
+    || confirmModal("Your changes haven’t been saved.", "Discard changes?", "Discard", "Keep editing");
 }
 
-function setModelOn(p: ProviderItem, m: string, on: boolean): void {
-  const off = new Set(p.disabled_models || []);
-  if (on) off.delete(m);
-  else off.add(m);
-  p.disabled_models = [...off];
+for (const [page, title] of sections) {
+  const tab = document.createElement("button");
+  tab.type = "button";
+  tab.dataset.page = page;
+  tab.textContent = title;
+  tab.onclick = async () => { if (await canLeaveSettings()) void openSettings(page); };
+  settingsNav.append(tab);
 }
 
-/** The metadata slot for one model, created on demand so a window can be set
- *  for a model the provider never described. */
-function metaOf(p: ProviderItem, m: string): api.ModelMeta {
-  const all = (p.model_meta = p.model_meta || {});
-  return (all[m] = all[m] || {});
+function closeSettings(): void {
+  ++settingsRequest;
+  settingsBody.replaceChildren();
+  overlay.close();
 }
 
-/** The window a model falls back to when nothing is set for it: what its
- *  provider advertised, then the provider-wide number, then the global one. */
-function fallbackWindow(p: ProviderItem, m: string): number {
-  return (p.model_meta || {})[m]?.advertised_window || p.context_window || defaultCtxWindow;
+function settingsProblem(message: string, retry: () => void) {
+  const page = document.createElement("div");
+  page.className = "settings-scroll";
+  const text = document.createElement("p");
+  text.setAttribute("role", "alert");
+  text.textContent = message;
+  const again = document.createElement("button");
+  again.className = "text-btn";
+  again.textContent = "Try again";
+  again.onclick = () => {
+    again.disabled = true;
+    retry();
+  };
+  page.append(text, again);
+  settingsBody.replaceChildren(page);
+  again.focus();
 }
 
-/** Read the open editor's text fields back into the draft. Called before any
- *  re-render or provider switch so typing is never silently thrown away. */
-function commitProviderForm(): void {
-  const p = editing();
-  if (!p) return;
-  p.name = el<HTMLInputElement>("#cfg-pname").value.trim() || p.id;
-  p.base_url = el<HTMLInputElement>("#cfg-base").value.trim();
-  p.api_key = el<HTMLInputElement>("#cfg-key").value.trim();
-  const win = parseInt(el<HTMLInputElement>("#cfg-ctxwin").value, 10);
-  p.context_window = win > 0 ? win : null;
-  // Per-model windows commit on blur, which Save would otherwise race.
-  overlay.querySelectorAll<HTMLInputElement>("#cfg-models .model-win").forEach((box) => {
-    const m = box.dataset.model;
-    if (m) setModelWindow(p, m, box.value);
-  });
-}
+el("#cfg-close").onclick = async () => { if (await canLeaveSettings()) closeSettings(); };
+overlay.oncancel = ev => {
+  ev.preventDefault();
+  el("#cfg-close").click();
+};
+document.getElementById("btn-settings")!.onclick = () => void openSettings();
 
-/** Store a hand-set window for one model. Blank clears the override and hands
- *  the model back to whatever its provider advertised. */
-function setModelWindow(p: ProviderItem, m: string, raw: string): void {
-  const n = parseInt(raw, 10);
-  metaOf(p, m).window_override = n > 0 ? n : null;
-}
-
-function renderModelList(): void {
-  const p = editing();
-  const box = el<HTMLElement>("#cfg-models");
-  const count = el<HTMLElement>("#cfg-mcount");
-  box.innerHTML = "";
-  if (!p) return;
-  const on = p.models.filter((m) => modelOn(p, m)).length;
-  count.textContent = p.models.length ? `${on}/${p.models.length} on` : "none yet — Refresh or add one";
-  const q = el<HTMLInputElement>("#cfg-mfilter").value.trim().toLowerCase();
-  const list = q ? p.models.filter((m) => m.toLowerCase().includes(q)) : p.models;
-  if (!list.length) {
-    const e = document.createElement("div");
-    e.className = "picker-empty";
-    e.textContent = p.models.length ? "No matching models" : "No models — hit Refresh, or add one by hand";
-    box.appendChild(e);
-    return;
+async function openSettings(page: SettingsPage = "connections", setup?: api.ProviderMode["kind"], editId?: string): Promise<void> {
+  const request = ++settingsRequest;
+  closePicker();
+  closeSlash();
+  closeRowMenu();
+  overlay.classList.toggle("setup", !!setup);
+  settingsNav.hidden = !!setup;
+  el("#settings-title").textContent = setup ? "Connect a model" : "Settings";
+  if (!overlay.open) overlay.showModal();
+  for (const tab of settingsNav.querySelectorAll("button")) {
+    if (tab.dataset.page === page) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
   }
-  list.forEach((m) => {
-    const meta = (p.model_meta || {})[m] || {};
-    const row = document.createElement("label");
-    row.className = "model-row";
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.checked = modelOn(p, m);
-    const name = document.createElement("span");
-    name.className = "model-name";
-    name.textContent = m;
-    if (meta.reasoning === true) {
-      const tag = document.createElement("span");
-      tag.className = "model-tag";
-      tag.textContent = "thinks";
-      tag.title = meta.reasoning_efforts?.length
-        ? "Takes a reasoning level: " + meta.reasoning_efforts.join(", ")
-        : "Takes a reasoning level — set it in the model picker";
-      name.appendChild(tag);
+  const active = settingsNav.querySelector<HTMLButtonElement>("[aria-current]")!;
+  if (!setup) active.focus();
+  const scroll = document.createElement("div");
+  scroll.className = "settings-scroll";
+  const heading = document.createElement("h2");
+  heading.textContent = active.textContent;
+  const status = document.createElement("p");
+  status.className = "note";
+  status.setAttribute("role", "status");
+  status.textContent = "Loading…";
+  scroll.append(heading, status);
+  settingsBody.replaceChildren(scroll);
+  try {
+    if (page === "extensions") {
+      status.textContent = protectedHost ? "External plugins and MCP servers are off in Protected mode." : "Plugin switches apply immediately. Reload after editing files on disk.";
+      const reload = document.createElement("button");
+      reload.id = "cfg-extreload";
+      reload.className = "text-btn";
+      reload.textContent = "Reload extensions";
+      reload.hidden = protectedHost || !api.isTauri;
+      const body = document.createElement("div");
+      body.id = "ext-body";
+      scroll.append(reload, body);
+      reload.onclick = async () => {
+        reload.disabled = true;
+        try {
+          await reloadExtensions();
+          if (body.isConnected) await renderExtensions();
+          status.textContent = "Extensions reloaded.";
+        } catch (e) {
+          status.textContent = `Could not reload extensions: ${e}`;
+        } finally { reload.disabled = false; }
+      };
+      await renderExtensions();
+      return;
     }
-    // Per-model window: the provider's own figure is the placeholder, so the
-    // box shows what will be used without pretending the user typed it.
-    const win = document.createElement("input");
-    win.type = "number";
-    win.className = "model-win";
-    win.min = "0";
-    win.step = "1000";
-    win.dataset.model = m;
-    win.value = meta.window_override ? String(meta.window_override) : "";
-    win.placeholder = fmtTokens(fallbackWindow(p, m));
-    win.title = meta.advertised_window
-      ? `Provider advertises ${meta.advertised_window.toLocaleString()} tokens. Type a number to override it.`
-      : `Nothing advertised for this model — using ${fallbackWindow(p, m).toLocaleString()} tokens. Type a number to set one.`;
-    const drop = document.createElement("button");
-    drop.className = "sess-act";
-    drop.type = "button";
-    drop.textContent = "×";
-    drop.title = "Remove from the list";
-    cb.addEventListener("change", () => {
-      setModelOn(p, m, cb.checked);
-      renderModelList();
-      renderProviderList();
-    });
-    win.addEventListener("click", (e) => e.stopPropagation());
-    win.addEventListener("change", () => {
-      setModelWindow(p, m, win.value);
-      win.placeholder = fmtTokens(fallbackWindow(p, m));
-    });
-    drop.addEventListener("click", (e) => {
-      e.preventDefault();
-      p.models = p.models.filter((x) => x !== m);
-      p.disabled_models = (p.disabled_models || []).filter((x) => x !== m);
-      delete (p.model_meta || {})[m];
-      renderModelList();
-      renderProviderList();
-    });
-    row.append(cb, name, win, drop);
-    box.appendChild(row);
-  });
+    if (page === "tools" || page === "access") {
+      status.remove();
+      const target = document.createElement("div");
+      scroll.append(target);
+      await renderConnections(target, currentSession, page, syncModelState, next => {
+        if (next === "folder" || next === "model") {
+          closeSettings();
+          if (next === "folder") void openFolder();
+          else openPicker();
+        } else void openSettings(next);
+      });
+      return;
+    }
+    if (api.isTauri && page === "connections" && !protectedHost && !pluginsReady) {
+      status.textContent = "Checking extension access…";
+      await workspaceReady;
+      if (request !== settingsRequest) return;
+    }
+    const cfg = await api.getConfig();
+    if (request !== settingsRequest) return;
+    if (page === "run") {
+      renderRunSettings(cfg);
+    } else if (api.isTauri && !protectedHost && !pluginsReady) {
+      settingsProblem(loadingPlugins ? "Extensions are still loading." : "Could not check extension access. Reload extensions or restart in Protected mode.",
+        () => void openSettings(page, setup, editId));
+    } else {
+      renderProviderList(cfg, scroll, status, setup, editId);
+    }
+  } catch (error) {
+    if (request === settingsRequest) settingsProblem(`Could not open ${active.textContent}: ${error}`, () => void openSettings(page, setup, editId));
+  }
 }
 
-function loadProviderToForm(p?: ProviderItem): void {
-  if (!p) return;
-  editingProviderId = p.id;
-  el<HTMLInputElement>("#cfg-pname").value = p.name || p.id;
-  el<HTMLInputElement>("#cfg-base").value = p.base_url;
-  el<HTMLInputElement>("#cfg-key").value = p.api_key;
-  el<HTMLInputElement>("#cfg-ctxwin").value = p.context_window ? String(p.context_window) : "";
-  el<HTMLInputElement>("#cfg-ctxwin").placeholder = String(defaultCtxWindow);
-  el<HTMLInputElement>("#cfg-mfilter").value = "";
-  el<HTMLInputElement>("#cfg-madd").value = "";
-  renderModelList();
-  el<HTMLElement>("#prov-edit").hidden = false;
-}
-
-function closeProviderForm(): void {
-  editingProviderId = "";
-  el<HTMLElement>("#prov-edit").hidden = true;
-  renderProviderList();
-}
-
-function renderProviderList(): void {
-  const box = el<HTMLElement>("#provlist");
-  box.innerHTML = "";
-  if (!draft.length) {
-    const e = document.createElement("div");
-    e.className = "picker-empty";
-    e.textContent = "No providers yet";
-    box.appendChild(e);
+function renderProviderList(cfg: Config, scroll: HTMLElement, status: HTMLElement, setup?: api.ProviderMode["kind"], editId?: string): void {
+  const list = configuredProviders(cfg);
+  const edit = (kind: api.ProviderMode["kind"], previous?: ProviderItem) => {
+    const form = connectionEditor(cfg, kind, previous, async () => {
+      if (setup) {
+        if (await canLeaveSettings()) closeSettings();
+      }
+      else {
+        settingsBody.replaceChildren(scroll);
+        const back = previous ? Array.from(scroll.querySelectorAll<HTMLButtonElement>(".prov-item .text-btn"))[list.indexOf(previous)]
+          : scroll.querySelector<HTMLButtonElement>(`[data-kind="${kind}"]`);
+        back?.focus();
+      }
+    }, async (next, firstModel) => {
+      if (!next && previous && !await confirmModal("Remove its saved key and models? Existing chats will keep their history but cannot use this connection.", `Remove ${previous.name}?`, "Remove", "Cancel")) return;
+      const change = previous && next && (next.mode.auth !== previous.mode.auth || next.mode.wire !== previous.mode.wire
+        || next.mode.account !== previous.mode.account || next.base_url !== previous.base_url || next.key_action !== "keep");
+      if (change && !await confirmModal("Existing chats and project grants stay tied to the old connection. You’ll need a new chat to use the changed connection.", "Change this connection?", "Save changes", "Cancel")) return;
+      const updated = list.filter(p => p !== previous);
+      if (next) updated.splice(previous ? list.indexOf(previous) : updated.length, 0, next);
+      const selected = next && firstModel ? { model: firstModel, provider_id: next.id } : {};
+      await api.saveConfig({ ...cfg, ...selected, providers: updated });
+      form.dataset.dirty = "false";
+      form.querySelector<HTMLInputElement>("#cfg-key")!.value = "";
+      await afterSave(next ? "Connection saved" : "Connection removed", !setup && !firstModel ? "connections" : undefined);
+    });
+    settingsBody.replaceChildren(form);
+    if (setup) {
+      const title = el("#connection-title");
+      el("#settings-title").textContent = title.textContent;
+      title.hidden = true;
+      el("#cfg-cancel").textContent = "Back";
+    }
+    const first = kind === "copilot" ? (previous ? "#cfg-account" : "#cfg-kind") : "#cfg-base";
+    el(first).focus();
+  };
+  if (setup) return edit(setup);
+  if (!list.length) {
+    status.textContent = "Choose a service for your first chat.";
+    scroll.append(connectionChoices(edit));
     return;
   }
-  draft.forEach((p) => {
+  status.textContent = "Turning a connection off pauses chats that use it. Their history stays here.";
+  const add = document.createElement("button");
+  add.className = "primary";
+  add.id = "cfg-addprov";
+  add.textContent = "Add connection";
+  add.onclick = () => {
+    const choices = connectionChoices(edit);
+    scroll.querySelector("h2")!.textContent = "Add connection";
+    status.textContent = "Choose a service.";
+    const back = document.createElement("button");
+    back.className = "text-btn";
+    back.textContent = "Back to connections";
+    back.onclick = () => void openSettings();
+    scroll.replaceChildren(scroll.querySelector("h2")!, status, choices, back);
+    choices.querySelector("button")!.focus();
+  };
+  scroll.append(add);
+  for (const p of list) {
     const row = document.createElement("div");
-    row.className = "prov-item" + (p.id === editingProviderId ? " editing" : "") + (p.enabled ? "" : " off");
+    row.className = "prov-item";
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
     toggle.checked = p.enabled;
-    toggle.title = p.enabled ? "Disable this provider" : "Enable this provider";
-    const lab = document.createElement("span");
-    lab.className = "prov-name";
-    lab.textContent = (p.name || p.id) + (p.base_url ? "  ·  " + hostOf(p.base_url) : "  ·  no URL");
-    const count = document.createElement("span");
-    count.className = "prov-count";
-    const on = p.models.filter((m) => modelOn(p, m)).length;
-    count.textContent = p.models.length ? `${on}/${p.models.length}` : "0";
-    count.title = "Models enabled";
-    const edit = document.createElement("button");
-    edit.className = "sess-act";
-    edit.type = "button";
-    edit.textContent = "✎";
-    edit.title = "Edit provider";
-    const del = document.createElement("button");
-    del.className = "sess-act";
-    del.type = "button";
-    del.textContent = "×";
-    del.title = "Delete provider";
-    row.append(toggle, lab, count, edit, del);
-    toggle.addEventListener("change", () => {
-      p.enabled = toggle.checked;
-      renderProviderList();
-    });
-    lab.addEventListener("click", () => {
-      commitProviderForm();
-      if (p.id === editingProviderId) closeProviderForm();
-      else {
-        loadProviderToForm(p);
-        renderProviderList();
+    toggle.setAttribute("aria-label", `Enable ${p.name}`);
+    const label = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = p.name;
+    const detail = document.createElement("span");
+    const count = p.models.filter(m => !p.disabled_models.includes(m)).length;
+    const target = p.mode.account ? `@${p.mode.account}` : p.base_url;
+    const kind = connectionLabels[p.mode.kind];
+    detail.textContent = [p.name !== kind && kind, target, `${count} model${count === 1 ? "" : "s"}`, !p.enabled && "Off"].filter(Boolean).join(" · ");
+    label.append(title, detail);
+    const manage = document.createElement("button");
+    manage.className = "text-btn";
+    manage.textContent = "Edit";
+    manage.setAttribute("aria-label", `Edit ${p.name}`);
+    manage.onclick = () => edit(p.mode.kind, p);
+    row.append(toggle, label, manage);
+    scroll.append(row);
+    toggle.onchange = async () => {
+      scroll.inert = true;
+      scroll.setAttribute("aria-busy", "true");
+      try {
+        await api.saveConfig({ ...cfg, providers: list.map(item => item === p ? { ...p, enabled: toggle.checked } : item) });
+        await afterSave(`${p.name} ${toggle.checked ? "enabled" : "disabled"}`, "connections");
+        settingsBody.querySelectorAll<HTMLInputElement>(".prov-item input")[list.indexOf(p)]?.focus();
+      } catch (e) {
+        toggle.checked = p.enabled;
+        status.textContent = `Could not update ${p.name}: ${e}`;
+        status.setAttribute("role", "alert");
+        scroll.inert = false;
+        scroll.removeAttribute("aria-busy");
+        toggle.focus();
       }
-    });
-    edit.addEventListener("click", () => {
-      commitProviderForm();
-      loadProviderToForm(p);
-      renderProviderList();
-    });
-    del.addEventListener("click", async () => {
-      if (!(await confirmModal('Delete provider "' + (p.name || p.id) + '"?'))) return;
-      draft = draft.filter((x) => x.id !== p.id);
-      if (editingProviderId === p.id) editingProviderId = "";
-      renderProviderList();
-      el<HTMLElement>("#prov-edit").hidden = !editing();
-    });
-    box.appendChild(row);
-  });
+    };
+  }
+  const requested = list.find(p => p.id === editId);
+  if (requested) edit(requested.mode.kind, requested);
 }
 
-el<HTMLInputElement>("#cfg-mfilter").addEventListener("input", renderModelList);
-
-el<HTMLButtonElement>("#cfg-refresh").addEventListener("click", async () => {
-  commitProviderForm();
-  const p = editing();
-  if (!p) return;
-  if (!p.base_url) {
-    statusText.textContent = "set a base URL first";
-    return;
-  }
-  statusText.textContent = "refreshing…";
+async function afterSave(message: string, stay?: SettingsPage): Promise<void> {
   try {
-    // The backend does the folding-in: what the provider advertises is
-    // refreshed, what the user set by hand is left alone. Assigning in place
-    // keeps this the same draft object the editor is pointed at.
-    Object.assign(p, await api.refreshModels(p));
-    renderModelList();
-    renderProviderList();
-    const described = p.models.filter((m) => (p.model_meta || {})[m]?.advertised_window).length;
-    statusText.textContent = described
-      ? `${p.models.length} models · ${described} with a window`
-      : `${p.models.length} models`;
+    await syncModelState();
+    if (stay) {
+      await openSettings(stay);
+      const status = settingsBody.querySelector<HTMLElement>('[role="status"]');
+      if (status) status.textContent = message;
+    } else {
+      closeSettings();
+      notify(message);
+      if (!messageBox.hidden) input.focus();
+    }
   } catch (e) {
-    statusText.textContent = "refresh failed";
-    console.error(e);
+    // The write already committed. Retry only the read, never key replacement.
+    if (overlay.open) settingsProblem(`${message}. Could not reload settings: ${e}`, () => void afterSave(message, stay));
+    else notify(`${message}. Could not reload settings: ${e}`, "error");
   }
-});
-
-function addModelByHand(): void {
-  const p = editing();
-  const input = el<HTMLInputElement>("#cfg-madd");
-  const m = input.value.trim();
-  if (!p || !m) return;
-  // Not every gateway lists everything it serves, so a model can be named by
-  // hand instead of only through /models.
-  if (!p.models.includes(m)) p.models.push(m);
-  p.disabled_models = (p.disabled_models || []).filter((x) => x !== m);
-  input.value = "";
-  renderModelList();
-  renderProviderList();
 }
-el<HTMLButtonElement>("#cfg-maddbtn").addEventListener("click", addModelByHand);
-el<HTMLInputElement>("#cfg-madd").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    addModelByHand();
+
+function renderRunSettings(cfg: Config) {
+  const form = document.createElement("form");
+  form.className = "settings-page";
+  form.innerHTML = `
+    <div class="settings-scroll">
+      <h2>Run settings</h2>
+      <label class="setting-check"><input type="checkbox" id="cfg-protected"/> Protected mode</label>
+      <p class="note">Required for private Azure access. Allows project reads and included tools. Turns off commands, writes, external plugins and MCP servers.</p>
+      <p class="note" id="cfg-restart" role="status"></p>
+      <div class="field">
+        <label for="cfg-policy">Commands and file writes</label>
+        <select id="cfg-policy">
+          <option value="ask">Ask before running</option>
+          <option value="sandbox" disabled>Run in a Windows sandbox</option>
+          <option value="auto">Run without asking</option>
+        </select>
+        <p class="note" id="cfg-policy-note"></p>
+      </div>
+      <label class="setting-check"><input id="cfg-worktrees" type="checkbox"/> Give each new task its own Git worktree</label>
+      <details id="cfg-options"><summary>Model defaults</summary>
+        <div class="field"><label for="cfg-sys">System prompt</label><textarea id="cfg-sys" rows="5"></textarea></div>
+        <div class="field"><label for="cfg-temp">Temperature</label><input id="cfg-temp" type="number" step="any" min="0" max="2" required/></div>
+      </details>
+    </div>
+    <div class="settings-footer">
+      <p class="note ext-err" id="cfg-error" role="alert"></p>
+      <div class="modal-actions"><button id="cfg-cancel" type="button">Cancel</button><button id="cfg-save" class="primary" type="submit">Save changes</button></div>
+    </div>`;
+  settingsBody.replaceChildren(form);
+  const profile = el<HTMLInputElement>("#cfg-protected");
+  const worktrees = el<HTMLInputElement>("#cfg-worktrees");
+  const policy = el<HTMLSelectElement>("#cfg-policy");
+  const note = el("#cfg-policy-note");
+  const restart = el("#cfg-restart");
+  const error = el("#cfg-error");
+  const system = el<HTMLTextAreaElement>("#cfg-sys");
+  const temperature = el<HTMLInputElement>("#cfg-temp");
+  if (!api.isTauri) {
+    el<HTMLButtonElement>("#cfg-save").disabled = true;
+    const note = document.createElement("p");
+    note.className = "note preview-only";
+    note.textContent = "Preview only. Open e for Windows to save settings.";
+    el(".settings-footer").prepend(note);
   }
-});
-
-el<HTMLButtonElement>("#cfg-mall").addEventListener("click", () => {
-  const p = editing();
-  if (!p) return;
-  p.disabled_models = [];
-  renderModelList();
-  renderProviderList();
-});
-el<HTMLButtonElement>("#cfg-mnone").addEventListener("click", () => {
-  const p = editing();
-  if (!p) return;
-  p.disabled_models = [...p.models];
-  renderModelList();
-  renderProviderList();
-});
-
-el<HTMLButtonElement>("#cfg-addprov").addEventListener("click", () => {
-  commitProviderForm();
-  const p: ProviderItem = {
-    id: "p" + Date.now().toString(36),
-    name: "Provider " + (draft.length + 1),
-    base_url: "",
-    api_key: "",
-    models: [],
-    context_window: null,
-    model_meta: {},
-    enabled: true,
-    disabled_models: [],
+  profile.checked = cfg.protected;
+  worktrees.checked = cfg.task_worktrees;
+  policy.value = cfg.sandbox ? "sandbox" : cfg.yolo ? "auto" : "ask";
+  policy.disabled = protectedHost;
+  temperature.value = String(cfg.temperature);
+  system.value = cfg.system;
+  let available: boolean | undefined;
+  function describe() {
+    restart.textContent = profile.checked === protectedHost ? "" : `Restart e after saving to turn Protected mode ${profile.checked ? "on" : "off"}.`;
+    note.textContent = protectedHost ? "Commands and writes are off in this window."
+      : policy.value === "auto" ? "Commands run with your Windows permissions and can change files without approval."
+      : available === false ? "Windows process containers are unavailable. Commands and writes require approval."
+      : policy.value === "sandbox" ? "No prompts. Writes are confined to the workspace and temporary folder." : "";
+  }
+  if (!protectedHost && api.isTauri) {
+    void api.sandboxAvailable().then(ok => {
+      available = ok;
+      policy.options[1].disabled = !ok;
+      describe();
+    }).catch(e => { error.textContent = `Could not check Windows sandbox support: ${e}`; });
+  }
+  describe();
+  form.oninput = () => { form.dataset.dirty = "true"; describe(); };
+  el("#cfg-cancel").onclick = closeSettings;
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    if (form.inert || !api.isTauri) return;
+    if (!cfg.yolo && policy.value === "auto" && !await confirmModal("PowerShell and file writes will run without prompting outside the Windows sandbox.", "Enable auto-approval?", "Enable", "Cancel")) return;
+    form.inert = true;
+    form.setAttribute("aria-busy", "true");
+    try {
+      await api.saveConfig({
+        ...cfg, system: system.value, temperature: temperature.valueAsNumber,
+        protected: profile.checked, task_worktrees: worktrees.checked,
+        yolo: policy.value === "auto", sandbox: policy.value === "sandbox",
+      });
+      await afterSave(profile.checked !== protectedHost ? "Restart e to apply Protected mode changes." : "Run settings saved");
+    } catch (e) {
+      form.inert = false;
+      form.removeAttribute("aria-busy");
+      error.textContent = String(e);
+    }
   };
-  draft.push(p);
-  loadProviderToForm(p);
-  renderProviderList();
-  el<HTMLInputElement>("#cfg-pname").focus();
-});
-
-el<HTMLButtonElement>("#cfg-delprov").addEventListener("click", async () => {
-  const p = editing();
-  if (!p) return;
-  if (!(await confirmModal('Delete provider "' + (p.name || p.id) + '"?'))) return;
-  draft = draft.filter((x) => x.id !== p.id);
-  editingProviderId = "";
-  el<HTMLElement>("#prov-edit").hidden = true;
-  renderProviderList();
-});
-
-async function openSettings(extensions = false): Promise<void> {
-  const cfg = await api.getConfig();
-  providers = cfg.providers || [];
-  draft = providers.map((p) => ({
-    ...p,
-    models: [...(p.models || [])],
-    disabled_models: [...(p.disabled_models || [])],
-    // Deep enough that editing a window in the draft can't reach through to
-    // the saved config and make Cancel a lie.
-    model_meta: Object.fromEntries(
-      Object.entries(p.model_meta || {}).map(([m, meta]) => [m, { ...meta }]),
-    ),
-  }));
-  currentWs = cfg.workspace;
-  defaultCtxWindow = cfg.context_window || 1_000_000;
-  editingProviderId = "";
-  el<HTMLElement>("#prov-edit").hidden = true;
-  el<HTMLInputElement>("#cfg-temp").value = String(cfg.temperature);
-  el<HTMLTextAreaElement>("#cfg-sys").value = cfg.system;
-  el<HTMLInputElement>("#cfg-yolo").checked = !!cfg.yolo;
-  el<HTMLInputElement>("#cfg-sandbox").checked = !!cfg.sandbox;
-  // MXC containers are a machine property Settings cannot conjure. Where they
-  // are missing the checkbox is disabled — it keeps showing (and saving) the
-  // stored value untouched — and the note says why approvals still apply.
-  const sandboxOk = await api.sandboxAvailable().catch(() => false);
-  el<HTMLInputElement>("#cfg-sandbox").disabled = !sandboxOk;
-  el<HTMLElement>("#cfg-sandbox-na").hidden = sandboxOk;
-  el<HTMLInputElement>("#cfg-worktrees").checked = cfg.task_worktrees !== false;
-  renderProviderList();
-  const ext = el<HTMLDetailsElement>("#cfg-ext");
-  ext.open = extensions;
-  void renderExtensions().then(() => {
-    if (extensions) ext.scrollIntoView({ block: "nearest" });
-  });
-  overlay.classList.add("open");
 }
 
 /// Everything the app found on disk, in one place: what loaded, what did not,
@@ -2618,10 +2988,21 @@ async function openSettings(extensions = false): Promise<void> {
 async function renderExtensions(): Promise<void> {
   const body = el<HTMLElement>("#ext-body");
   const ws = activeWorkspace();
-  const [skills, servers] = await Promise.all([
-    api.listSkills(ws || undefined).catch(() => [] as api.SkillMeta[]),
-    api.listMcpServers().catch(() => [] as api.McpStatus[]),
-  ]);
+  if (!api.isTauri) {
+    body.textContent = "Open e for Windows to manage installed plugins, skills and MCP servers.";
+    return;
+  }
+  let skills: api.SkillMeta[];
+  let servers: api.McpStatus[];
+  try {
+    [skills, servers] = await Promise.all([api.listSkills(ws || undefined), api.listMcpServers()]);
+  } catch (e) {
+    body.setAttribute("role", "alert");
+    body.textContent = `Could not list extensions: ${e}`;
+    return;
+  }
+  if (!body.isConnected) return;
+  body.removeAttribute("role");
   body.textContent = "";
   const scope = document.createElement("p");
   scope.className = "note";
@@ -2667,10 +3048,19 @@ async function renderExtensions(): Promise<void> {
     box.checked = p.enabled;
     box.addEventListener("change", () => {
       void (async () => {
+        box.disabled = true;
         await api.setPluginEnabled(p.name, box.checked);
         await loadPlugins();
-        await renderExtensions();
-      })();
+        if (body.isConnected) await renderExtensions();
+      })().catch(e => {
+        box.checked = p.enabled;
+        box.disabled = false;
+        const error = document.createElement("p");
+        error.className = "ext-err";
+        error.setAttribute("role", "alert");
+        error.textContent = String(e);
+        row.append(error);
+      });
     });
     const title = document.createElement("span");
     title.className = "ext-name";
@@ -2760,87 +3150,92 @@ async function renderExtensions(): Promise<void> {
 
   // Servers start in the background, so a row that says "starting" is a
   // promise to come back — otherwise Reload leaves the pane stuck on it.
-  if (servers.some((m) => m.state === "starting") && overlay.classList.contains("open")) {
+  if (servers.some((m) => m.state === "starting")) {
     setTimeout(() => {
-      if (overlay.classList.contains("open")) void renderExtensions();
+      if (body.isConnected) void renderExtensions();
     }, 700);
   }
 }
 
-function closeSettings(): void {
-  overlay.classList.remove("open");
+function renderDestination(): void {
+  const check = ++checkNumber;
+  const sid = currentSession;
+  const choice = selectedChoice();
+  const connection = providers.find(p => p.id === currentProviderId);
+  const target = connection?.base_url || connection?.mode.account || "";
+  modelPill.replaceChildren();
+  if (choice) {
+    const service = document.createElement("span");
+    service.className = "model-source";
+    service.textContent = providerLabel();
+    const model = document.createElement("span");
+    model.className = "model-selected";
+    model.textContent = currentModel;
+    modelPill.append(service, model);
+  } else modelPill.textContent = currentModel ? `Unavailable · ${currentModel}` : "Choose model";
+  renderReasoning(choice);
+  const label = choice ? `${providerLabel()} · ${currentModel}` : modelPill.textContent;
+  modelPill.setAttribute("aria-label", `Choose model: ${label}`);
+  modelPill.title = [label, target, "Choose model (Ctrl+M)"].filter(Boolean).join(" · ");
+  setupStep = undefined;
+  if (api.isTauri && sid && choice && connection && !activeChat()?.route?.review && !needsProtectedMode()) {
+    const copilot = choice.kind.startsWith("copilot");
+    const privateAccess = connection.mode.auth !== "key" || !!activeChat()?.route?.grant;
+    if (copilot || privateAccess) {
+      setupStep = { message: "Checking this connection on your PC…" };
+      void (async (): Promise<SetupStep | undefined> => {
+        if (copilot && !await api.copilotInstalled()) {
+          return { message: "Install the Copilot component for e before sending.", action: "connection" };
+        }
+        if (privateAccess) return projectSetupStep(sid, connection.mode.auth);
+      })().catch((e): SetupStep => ({ message: `Could not check this connection: ${e}`, action: "retry" }))
+        .then(step => {
+          if (check !== checkNumber || sid !== currentSession) return;
+          setupStep = step;
+          applyChatUI();
+        });
+    }
+  }
+  applyChatUI();
 }
-overlay.querySelector("#cfg-cancel")!.addEventListener("click", closeSettings);
-overlay.querySelector("#cfg-save")!.addEventListener("click", async () => {
-  commitProviderForm();
-  const workspace = currentWs;
-  const temperature = parseFloat(el<HTMLInputElement>("#cfg-temp").value) || 1;
-  const system = el<HTMLTextAreaElement>("#cfg-sys").value;
-  const yolo = el<HTMLInputElement>("#cfg-yolo").checked;
-  const sandbox = el<HTMLInputElement>("#cfg-sandbox").checked;
-  const taskWorktrees = el<HTMLInputElement>("#cfg-worktrees").checked;
-  const cfg: Config = {
-    // Settings decides what is *available*; the picker decides what is in use.
-    // Leaving the connection and the selection empty tells the backend to keep
-    // its own — saving Settings must never move a chat to another model.
-    base_url: "",
-    api_key: "",
-    model: "",
-    provider_id: "",
-    workspace,
-    system,
-    temperature,
-    yolo,
-    sandbox,
-    task_worktrees: taskWorktrees,
-    models: [],
-    context_window: defaultCtxWindow,
-    providers: draft,
-  };
-  await api.saveConfig(cfg);
-  providers = draft;
-  await syncModelState();
-  setYoloIndicator(yolo);
-  setSandboxIndicator(sandbox);
-  closeSettings();
-});
-overlay.addEventListener("click", (e) => {
-  if (e.target === overlay) closeSettings();
-});
-document.getElementById("btn-settings")!.addEventListener("click", () => void openSettings());
-overlay.querySelector("#cfg-extreload")!.addEventListener("click", () => {
-  void (async () => {
-    await reloadExtensions();
-    await renderExtensions();
-  })();
-});
 
-/// Pull the catalogue and the resolved selection back from the backend. It is
-/// the arbiter: turning a provider or model off can move the selection, and
-/// the UI must show where it actually landed rather than what was clicked.
-async function syncModelState(): Promise<void> {
-  catalog = await api.listModels().catch(() => [] as api.ModelChoice[]);
-  const cfg = await api.getConfig();
+/// Catalog defaults are for empty chats only. A disabled route stays visible.
+async function syncModelState(paint = true): Promise<void> {
+  const request = ++modelSync;
+  const [models, cfg] = await Promise.all([api.listModels(), api.getConfig()]);
+  if (request !== modelSync) return;
+  catalog = models;
+  protectedHost = cfg.protected_host === true;
+  restartNeeded = cfg.protected !== protectedHost;
+  currentWs = cfg.workspace;
+  defaultCtxWindow = cfg.context_window || 1_000_000;
+  autoApprove = cfg.yolo;
+  sandboxOn = false;
+  checkingSandbox = !protectedHost && cfg.sandbox;
+  if (checkingSandbox) {
+    void api.sandboxAvailable().then(ok => {
+      if (request !== modelSync) return;
+      checkingSandbox = false;
+      sandboxOn = ok;
+      updatePermissions();
+    }).catch(e => {
+      if (request !== modelSync) return;
+      checkingSandbox = false;
+      updatePermissions();
+      notify(`Could not verify sandbox support: ${e}`, "error");
+    });
+  }
   // Editing providers can move any chat's window, so no cached budget survives
   // a sync. Each chat re-reads its own on its next render or send.
   ctxWindows.clear();
-  providers = cfg.providers || providers;
-  // Leave a chat on its own model while that model is still on offer. Only
-  // when it has been turned off (or removed) does the chat move — and then it
-  // moves for real, so its next run doesn't hit a model nothing serves.
-  const stillOffered = catalog.some(
-    (c) => c.model === currentModel && c.provider_id === currentProviderId,
-  );
-  if (!stillOffered) {
+  providers = configuredProviders(cfg);
+  // A missing route is an error, never consent to forward the current chat.
+  if (!activeChat()?.route && !activeChat()?.model && !turns.length && !cur().draftTarget) {
     currentModel = cfg.model || "";
     currentProviderId = cfg.provider_id || "";
-    if (currentSession && currentModel) {
-      await api.setSessionModel(currentSession, currentModel, currentProviderId);
-    }
   }
-  modelPill.textContent = pillText();
-  sbModel.textContent = currentModel || "?";
-  sbProv.textContent = "[" + providerLabel() + "]";
+  if (!paint) return;
+  renderDestination();
   await refreshCtxWindow(currentSession);
   sbUpdate();
 }
@@ -2848,50 +3243,45 @@ async function syncModelState(): Promise<void> {
 /// Point the UI at the model a chat is on. A chat can sit on a model from any
 /// provider, so the provider label and the context budget move with it.
 async function applySessionModel(model: string, provider: string): Promise<void> {
-  if (model) {
+  const sid = currentSession;
+  const draft = cur().draftTarget;
+  if (draft && !model) {
+    currentModel = draft.model;
+    currentProviderId = draft.provider;
+  } else if (model) {
     currentModel = model;
-    currentProviderId =
-      provider || catalog.find((c) => c.model === model)?.provider_id || currentProviderId;
+    const matches = catalog.filter((c) => c.model === model);
+    currentProviderId = provider || (matches.length === 1 ? matches[0].provider_id : "");
+  } else {
+    const cfg = await api.getConfig();
+    if (sid !== currentSession) return;
+    currentModel = cfg.model;
+    currentProviderId = cfg.provider_id;
   }
-  modelPill.textContent = pillText();
-  sbModel.textContent = currentModel || "?";
-  sbProv.textContent = "[" + providerLabel() + "]";
-  await refreshCtxWindow(currentSession);
-  sbUpdate();
+  await refreshCtxWindow(sid);
+  if (sid === currentSession) renderDestination();
 }
 
 
 // ---------- init ----------
 async function init(): Promise<void> {
-  renderSuggestions();
-  empty.classList.remove("hidden");
-  updateInputState();
-
-  if (!api.isTauri) {
-    statusText.textContent = "browser preview";
-    modelPill.textContent = "—";
-    input.placeholder = "Run with `npm run tauri dev` for the real harness";
-    return;
-  }
-
   try {
-    const cfg = await api.getConfig();
-    defaultCtxWindow = cfg.context_window || 1_000_000;
-    await syncModelState();
-    setYoloIndicator(!!cfg.yolo);
-    setSandboxIndicator(!!cfg.sandbox);
+    // Don't paint a setup or empty-chat screen over a returning user's
+    // conversation while the local session index is still being read.
+    await syncModelState(!api.isTauri);
+    if (!api.isTauri) return;
     await refreshSessions();
-    if (pinned) openSessions();
     if (currentSession) {
       const g = await api.getSession(currentSession);
       renderHistory(g.messages);
       seedContextEstimate(currentSession, g.context_estimate);
       ui(currentSession).running = !!g.running;
+      ui(currentSession).reviewCurrent = g.review_current;
       await applySessionModel(g.model, g.provider);
-    }
+    } else renderDestination();
     updateChatTitle();
-    updateChatBanner();
     applyChatUI();
+    if (!messageBox.hidden && !input.readOnly) input.focus();
     // Plugins load once projects are known, so a project's own .e/plugins is
     // in scope rather than only the global folder.
     await loadPlugins();
@@ -2903,30 +3293,34 @@ async function init(): Promise<void> {
     // may emit scripts at this window.
     await bootCodemode();
   } catch (e) {
+    statusWrap.hidden = false;
     statusWrap.classList.add("error");
-    statusText.textContent = "unreachable";
-    modelPill.textContent = "error";
-    console.error(e);
+    statusText.textContent = "Startup failed";
+    const banner = document.getElementById("chat-banner")!;
+    banner.hidden = false;
+    banner.textContent = `Could not open the workspace: ${e}`;
   }
 }
 
-/// Reset the cost/token readout for a chat that has no history to account for.
-function resetSB(sid = currentSession): void {
-  if (!sid) return;
-  const s = ui(sid);
-  s.baseIn = s.baseOut = s.liveIn = s.liveOut = s.ctxIn = s.money = 0;
-  s.costKnown = false;
-  s.errored = false;
-  if (sid === currentSession) sbUpdate();
+// ---------- projects ----------
+async function openFolder(): Promise<void> {
+  try {
+    const dir = await pickFolder();
+    if (!dir) return;
+    const project = projects.find(p => p.workspace === dir) ?? await api.newProject("", dir);
+    await newChat(project.id);
+  } catch (e) {
+    notify(`Could not open a project: ${e}`, "error");
+  }
 }
 
 // ---------- project modals ----------
-const pm = document.createElement("div");
-pm.className = "overlay";
+const pm = document.createElement("dialog");
+pm.className = "modal";
+pm.setAttribute("aria-label", "New project");
 pm.innerHTML = `
-  <div class="modal">
     <h3>New project</h3>
-    <div class="field"><label class="lbl">Name</label><input id="pm-name" spellcheck="false" placeholder="my-project"/></div>
+    <div class="field"><label class="lbl" for="pm-name">Name</label><input id="pm-name" spellcheck="false" placeholder="my-project"/></div>
     <div class="field">
       <label class="lbl">Location</label>
       <div class="rm-folder"><code id="pm-parent"></code><button id="pm-pick-parent" type="button">Choose&hellip;</button></div>
@@ -2937,8 +3331,7 @@ pm.innerHTML = `
       <button id="pm-cancel">Cancel</button>
       <button id="pm-open" title="Use a folder that already exists">Open existing folder&hellip;</button>
       <button id="pm-go" class="primary">Create</button>
-    </div>
-  </div>`;
+    </div>`;
 document.body.appendChild(pm);
 const pmName = pm.querySelector("#pm-name") as HTMLInputElement;
 const pmParent = pm.querySelector("#pm-parent") as HTMLElement;
@@ -2956,11 +3349,9 @@ function pmRender(): void {
   pmTarget.textContent = n && pmParentDir ? `Creates ${pmParentDir.replace(/[\\/]+$/, "")}\\${n}` : "";
 }
 async function startProject(dir: string): Promise<void> {
-  await api.newProject("", dir);
-  const meta = await api.newSession("Chat 1", dir, currentModel, currentProviderId);
-  pm.classList.remove("open");
-  await refreshSessions();
-  if (meta.id) await loadSession(meta.id);
+  const project = projects.find(p => p.workspace === dir) ?? await api.newProject("", dir);
+  pm.close();
+  await newChat(project.id);
 }
 
 pmName.addEventListener("input", () => { pmShowErr(""); pmRender(); });
@@ -2975,26 +3366,24 @@ pm.querySelector("#pm-pick-parent")!.addEventListener("click", async () => {
   pmShowErr("");
   pmRender();
 });
-pm.querySelector("#pm-cancel")!.addEventListener("click", () => pm.classList.remove("open"));
-pm.addEventListener("click", (e) => { if (e.target === pm) pm.classList.remove("open"); });
-pm.querySelector("#pm-open")!.addEventListener("click", async () => {
-  const dir = await pickFolder();
-  if (dir) await startProject(dir);
+pm.querySelector("#pm-cancel")!.addEventListener("click", () => pm.close());
+pm.querySelector("#pm-open")!.addEventListener("click", () => {
+  pm.close();
+  void openFolder();
 });
 pm.querySelector("#pm-go")!.addEventListener("click", async () => {
   let dir: string;
   try {
     dir = await api.createProjectFolder(pmParentDir, pmName.value);
+    await startProject(dir);
   } catch (e) {
     pmShowErr(String(e));
-    return;
   }
-  await startProject(dir);
 });
 function openProjModal(): void {
   pmName.value = "";
   pmShowErr("");
-  pm.classList.add("open");
+  pm.showModal();
   pmName.focus();
   void (async () => {
     pmParentDir = localStorage.getItem("e:projParent") || (await api.defaultProjectsDir());
@@ -3002,12 +3391,12 @@ function openProjModal(): void {
   })();
 }
 
-const rm = document.createElement("div");
-rm.className = "overlay";
+const rm = document.createElement("dialog");
+rm.className = "modal";
+rm.setAttribute("aria-label", "Edit project");
 rm.innerHTML = `
-  <div class="modal">
-    <h3>Project</h3>
-    <div class="field"><label class="lbl">Name</label><input id="rm-input" spellcheck="false"/></div>
+    <h3>Edit project</h3>
+    <div class="field"><label class="lbl" for="rm-input">Name</label><input id="rm-input" spellcheck="false"/></div>
     <div class="field">
       <label class="lbl">Folder</label>
       <div class="rm-folder"><code id="rm-ws"></code><button id="rm-pick" type="button">Choose&hellip;</button></div>
@@ -3016,8 +3405,7 @@ rm.innerHTML = `
     <div class="modal-actions">
       <button id="rm-cancel">Cancel</button>
       <button id="rm-save" class="primary">Save</button>
-    </div>
-  </div>`;
+    </div>`;
 document.body.appendChild(rm);
 const rmInput = rm.querySelector("#rm-input") as HTMLInputElement;
 const rmWs = rm.querySelector("#rm-ws") as HTMLElement;
@@ -3041,10 +3429,9 @@ rm.querySelector("#rm-pick")!.addEventListener("click", () => {
   void (async () => {
     const dir = await pickFolder();
     if (dir) await showRenameWorkspace(dir);
-  })();
+  })().catch(e => notify(String(e), "error"));
 });
-rm.querySelector("#rm-cancel")!.addEventListener("click", () => rm.classList.remove("open"));
-rm.addEventListener("click", (e) => { if (e.target === rm) rm.classList.remove("open"); });
+rm.querySelector("#rm-cancel")!.addEventListener("click", () => rm.close());
 rm.querySelector("#rm-save")!.addEventListener("click", async () => {
   const v = rmInput.value.trim();
   if (renameProjId) {
@@ -3052,14 +3439,14 @@ rm.querySelector("#rm-save")!.addEventListener("click", async () => {
     if (renameProjWs && renameProjWs !== renameProjOrigWs) await api.setProjectWorkspace(renameProjId, renameProjWs);
     await refreshSessions();
   }
-  rm.classList.remove("open");
+  rm.close();
 });
 function openRenameModal(id: string, name: string, workspace: string): void {
   renameProjId = id;
   renameProjOrigWs = workspace;
   rmInput.value = name;
   void showRenameWorkspace(workspace);
-  rm.classList.add("open");
+  rm.showModal();
   rmInput.focus();
 }
 
@@ -3148,7 +3535,8 @@ let paneWidth = Math.max(PANE_MIN, Number(localStorage.getItem("e:pane-w")) || 3
 let paneSeq = 0;
 
 function paneMaxWidth(): number {
-  return Math.max(PANE_MIN, Math.round(window.innerWidth * PANE_MAX_SHARE));
+  const remaining = window.innerWidth - (narrow.matches ? 0 : sidebar.offsetWidth);
+  return Math.max(PANE_MIN, Math.min(remaining - 390, Math.round(window.innerWidth * PANE_MAX_SHARE)));
 }
 
 function applyPaneWidth(w: number): void {
@@ -3196,6 +3584,14 @@ function renderPaneTabs(): void {
     const el = document.createElement("div");
     el.className = "pane-tab" + (t.tab === active ? " active" : "") + (t.done ? " exited" : "");
     el.setAttribute("role", "tab");
+    el.tabIndex = 0;
+    el.onkeydown = ev => {
+      if (ev.target === el && (ev.key === " " || ev.key === "Enter")) {
+        ev.preventDefault();
+        activatePaneTab(t.tab);
+        paneTabList.querySelector<HTMLElement>(".pane-tab.active")?.focus();
+      }
+    };
     el.setAttribute("aria-selected", t.tab === active ? "true" : "false");
     el.title = t.title;
     const label = document.createElement("span");
@@ -3223,6 +3619,17 @@ function renderPaneTabs(): void {
     paneTabList.appendChild(el);
   }
   paneEmpty.hidden = list.length > 0;
+  const canAdd = paneViews.size > 0;
+  paneAdd.hidden = !canAdd;
+  document.getElementById("pane-hint")!.textContent = protectedHost ? "Plugin views are off in Protected mode."
+    : canAdd ? "Choose a view for this chat." : "No plugin views are installed.";
+  const browse = document.getElementById("pane-browse")!;
+  browse.textContent = canAdd ? "Add view" : "Manage extensions";
+  browse.onclick = ev => {
+    ev.stopPropagation();
+    if (canAdd) paneAdd.click();
+    else void openSettings("extensions");
+  };
   // Only the current chat's views may be on screen. A tab left visible after a
   // chat switch is a terminal in the wrong project's folder.
   for (const [, all] of paneTabs) {
@@ -3359,7 +3766,7 @@ function openPaneMenu(): void {
     paneMenuList.appendChild(row);
   }
   for (const v of views) {
-    const row = document.createElement("div");
+    const row = document.createElement("button");
     row.className = "picker-item";
     row.innerHTML = `<span class="pi-name"></span><span class="pi-sub"></span>`;
     (row.querySelector(".pi-name") as HTMLElement).textContent = (v.icon ? v.icon + " " : "") + v.title;
@@ -3393,7 +3800,7 @@ document.addEventListener("click", (e) => {
 // Escape closes the menu before anything else can read it — without this it is
 // the one popup in the app you can only dismiss with the mouse.
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || paneMenu.hidden) return;
+  if (e.key !== "Escape" || paneMenu.hidden || document.querySelector("dialog[open]")) return;
   e.preventDefault();
   e.stopPropagation();
   paneMenu.hidden = true;
@@ -3402,6 +3809,7 @@ paneBtn.addEventListener("click", () => setPaneOpen(!paneOpen));
 
 // Ctrl/Cmd+B is the near-universal "toggle the side panel" binding.
 document.addEventListener("keydown", (e) => {
+  if (document.querySelector("dialog[open]")) return;
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
     e.preventDefault();
     setPaneOpen(!paneOpen);
@@ -3527,6 +3935,7 @@ let pluginStatus: PluginStatus[] = [];
 /// True while `loadPlugins` is running, so registrations made during the load
 /// are published once at the end instead of once each.
 let loadingPlugins = false;
+let pluginsReady = false;
 
 interface PluginAPIHost {
   /** The plugin's own folder name. */
@@ -3560,48 +3969,42 @@ interface PluginAPIHost {
 function notify(msg: string, kind = "info"): void {
   const t = document.createElement("div");
   t.className = "toast" + (kind === "error" ? " err" : "");
+  t.setAttribute("role", kind === "error" ? "alert" : "status");
   t.textContent = msg;
-  document.body.appendChild(t);
+  (document.querySelector("dialog[open]") ?? document.body).appendChild(t);
   setTimeout(() => t.classList.add("out"), 2600);
   setTimeout(() => t.remove(), 3000);
 }
 
 function confirmModal(msg: string, title = "Confirm", yesLabel = "Yes", noLabel = "No"): Promise<boolean> {
   return new Promise((resolve) => {
-    const ov = document.createElement("div");
-    ov.className = "overlay";
-    ov.innerHTML = `<div class="modal"><h3></h3><p class="note"></p><div class="modal-actions"><button id="cm-no"></button><button id="cm-yes" class="primary"></button></div></div>`;
+    const ov = document.createElement("dialog");
+    ov.className = "modal confirmation";
+    ov.setAttribute("aria-label", title);
+    ov.innerHTML = `<h3></h3><p class="note"></p><form method="dialog" class="modal-actions"><button value="cancel" autofocus></button><button value="confirm" class="primary"></button></form>`;
     (ov.querySelector("h3") as HTMLElement).textContent = title;
     (ov.querySelector(".note") as HTMLElement).textContent = msg;
-    const yes = ov.querySelector("#cm-yes") as HTMLButtonElement;
-    const no = ov.querySelector("#cm-no") as HTMLButtonElement;
+    const yes = ov.querySelector<HTMLButtonElement>('[value="confirm"]')!;
+    const no = ov.querySelector<HTMLButtonElement>('[value="cancel"]')!;
     yes.textContent = yesLabel;
     no.textContent = noLabel;
-    const done = (v: boolean): void => {
-      document.removeEventListener("keydown", onKey, true);
+    ov.onkeydown = ev => {
+      if (ev.key === "Enter" && (ev.repeat || ev.isComposing)) ev.preventDefault();
+    };
+    ov.onclose = () => {
       ov.remove();
-      resolve(v);
+      resolve(ov.returnValue === "confirm");
     };
-    // Capture, so Escape closes this dialog instead of reaching the composer's
-    // "Escape stops the run" binding underneath.
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
-      else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); done(true); }
-    };
-    document.addEventListener("keydown", onKey, true);
     document.body.appendChild(ov);
-    ov.classList.add("open");
-    yes.focus();
-    yes.addEventListener("click", () => done(true));
-    no.addEventListener("click", () => done(false));
-    ov.addEventListener("click", (e) => { if (e.target === ov) done(false); });
+    ov.showModal();
+    no.focus();
   });
 }
 
 /// A task's worktree finishes building after the task was opened, which moves
 /// the folder it runs in and makes closing it destructive. Re-read the list so
 /// the sidebar — and the confirmation it shows on Close — tell the truth.
-api.onSessionsChanged(() => void refreshSessions());
+api.onSessionsChanged(() => void refreshSessions().catch(e => notify(`Could not update chats: ${e}`, "error")));
 
 // Levels and windows were re-read from the providers at startup; show them,
 // including in the picker if it is already open.
@@ -3617,11 +4020,7 @@ api.onWorktreeStatus((status) => {
     ? null
     : { phase: status.phase, message: status.message };
   if (status.sid === currentSession) {
-    renderActivity();
-    updateEmpty();
-    const preparing = s.worktree?.phase === "preparing";
-    setBusy(s.running || preparing);
-    statusText.textContent = preparing ? "preparing" : s.errored ? "error" : s.running ? "working" : "ready";
+    applyChatUI();
   } else if (status.phase === "error") {
     notify(`“${sessionName(status.sid)}”: ${status.message}`, "error");
   }
@@ -3637,14 +4036,19 @@ api.onCloseRequested((running) => {
   void (async () => {
     try {
       const names = running.map(sessionName);
+      const hasDrafts = Array.from(chatUI.values()).some(chat => chat.draft.trim() || chat.images.length || chat.queued);
       const msg = names.length
         ? `${names.length === 1 ? "“" + names[0] + "” is" : names.length + " chats are"} still running. Quitting now interrupts ${names.length === 1 ? "it" : "them"} and loses the work in flight.`
-        : "Quit e?";
-      if (await confirmModal(msg, names.length ? "Quit while running?" : "Quit e", "Quit", "Stay")) {
+        : "Your saved chats will be here when you return.";
+      const warning = hasDrafts ? " Unsent drafts and pasted images will be lost." : "";
+      if (await confirmModal(msg + warning, names.length ? "Quit while running?" : "Quit e?", "Quit", "Stay")) {
         await api.confirmClose();
       } else {
         await api.closeDismissed();
       }
+    } catch (e) {
+      notify(`Could not close e: ${e}`, "error");
+      await api.closeDismissed();
     } finally {
       closePrompt = false;
     }
@@ -3948,10 +4352,7 @@ function resetPluginRuntime(): void {
 /// folder's `.e/`, so it has to be the same directory the tools use — the
 /// global default would point a project at someone else's plugins.
 function activeWorkspace(): string {
-  const chat = sessions.find((x) => x.id === currentSession);
-  if (chat && chat.detached && chat.workspace) return chat.workspace;
-  const p = projects.find((x) => x.id === currentProject);
-  return (p && p.workspace) || currentWs || "";
+  return activeChat()?.workspace || activeProject()?.workspace || currentWs || "";
 }
 
 /// Discover, load and register every enabled plugin for the current project.
@@ -3959,6 +4360,7 @@ function activeWorkspace(): string {
 /// cannot leave a removed plugin's tools behind.
 async function loadPlugins(): Promise<void> {
   if (!api.isTauri) return;
+  pluginsReady = false;
   resetPluginRuntime();
   loadingPlugins = true;
   const ws = activeWorkspace();
@@ -3968,6 +4370,7 @@ async function loadPlugins(): Promise<void> {
   } catch (e) {
     console.error("plugin discovery", e);
     loadingPlugins = false;
+    notify(`Could not list plugins: ${e}`, "error");
     return;
   }
   for (const info of found) {
@@ -3986,6 +4389,8 @@ async function loadPlugins(): Promise<void> {
     }
   }
   loadingPlugins = false;
+  pluginsReady = true;
+  renderPaneTabs();
   await publishPluginTools();
   // The engine only pays for the veto hook when something is actually
   // listening for tool calls.
@@ -4018,81 +4423,134 @@ async function reloadExtensions(): Promise<void> {
   notify("Extensions reloaded");
 }
 // ---------- chat rename ----------
-const cr = document.createElement("div");
-cr.className = "overlay";
-cr.innerHTML = `<div class="modal"><h3>Rename chat</h3><div class="field"><input id="cr-input" spellcheck="false"/></div><div class="modal-actions"><button id="cr-cancel">Cancel</button><button id="cr-save" class="primary">Save</button></div></div>`;
+const cr = document.createElement("dialog");
+cr.className = "modal";
+cr.setAttribute("aria-label", "Rename chat");
+cr.innerHTML = `<form><h3>Rename chat</h3><div class="field"><input id="cr-input" aria-label="Chat name" required spellcheck="false"/></div><div class="modal-actions"><button type="button" id="cr-cancel">Cancel</button><button id="cr-save" class="primary">Save</button></div></form>`;
 document.body.appendChild(cr);
 const crInput = cr.querySelector("#cr-input") as HTMLInputElement;
 let crTarget = "";
-cr.querySelector("#cr-cancel")!.addEventListener("click", () => cr.classList.remove("open"));
-cr.addEventListener("click", (e) => { if (e.target === cr) cr.classList.remove("open"); });
-cr.querySelector("#cr-save")!.addEventListener("click", async () => {
+cr.querySelector("#cr-cancel")!.addEventListener("click", () => cr.close());
+cr.querySelector("form")!.onsubmit = async ev => {
+  ev.preventDefault();
   const v = crInput.value.trim();
-  if (v && crTarget) {
-    await api.renameSession(crTarget, v);
+  try {
+    if (!v || !await api.renameSession(crTarget, v)) throw new Error("Enter a chat name.");
     await refreshSessions();
+    cr.close();
+  } catch (e) {
+    notify(String(e), "error");
   }
-  cr.classList.remove("open");
-});
+};
 function openChatRename(id: string, name: string): void {
   crTarget = id;
   crInput.value = name;
-  cr.classList.add("open");
+  cr.showModal();
   crInput.focus();
 }
 
 // ---------- history search (U9) ----------
-const kpal = document.createElement("div");
-kpal.className = "overlay kpalette";
+const kpal = document.createElement("dialog");
+kpal.className = "modal kpal-modal";
+kpal.setAttribute("aria-label", "Search chats");
 kpal.innerHTML = `
-  <div class="modal kpal-modal">
-    <input id="kp-input" placeholder="Search chats and messages…" spellcheck="false" autocomplete="off"/>
-    <div class="picker-list" id="kp-results"></div>
-  </div>`;
+  <div class="search-line">
+    <input id="kp-input" type="search" aria-label="Search chats and messages" aria-controls="kp-results" placeholder="Search chats and messages…" spellcheck="false" autocomplete="off"/>
+    <button type="button" class="icon-btn" aria-label="Close search" title="Close search (Esc)">×</button>
+  </div>
+  <div class="picker-list" id="kp-results"></div>
+  <p class="note" id="kp-status" role="status"></p>`;
 document.body.appendChild(kpal);
-let kpOpen = false;
-function toggleKpal(force?: boolean): void {
-  kpOpen = force !== undefined ? force : !kpOpen;
-  kpal.classList.toggle("open", kpOpen);
-  if (kpOpen) (document.getElementById("kp-input") as HTMLInputElement).focus();
-  else void refreshSessions();
-}
-document.getElementById("kp-input")?.addEventListener("input", async (e) => {
-  const q = (e.target as HTMLInputElement).value.trim();
-  const box = document.getElementById("kp-results") as HTMLElement;
-  box.innerHTML = "";
-  if (!q || q.length < 2) return;
-  try {
-    const r = await api.searchSessions(q);
-    r.results.slice(0, 15).forEach((m) => {
-      const it = document.createElement("div");
-      it.className = "picker-item";
-      const label = document.createElement("span");
-      label.textContent = "[" + (m.session_name || "chat") + "] " + m.snippet;
-      it.appendChild(label);
-      it.addEventListener("click", () => {
-        void loadSession(m.session_id);
-        toggleKpal(false);
-      });
-      box.appendChild(it);
-    });
-    if (!r.results.length) {
-      const e2 = document.createElement("div");
-      e2.className = "picker-empty";
-      e2.textContent = "No matches";
-      box.appendChild(e2);
+const searchInput = kpal.querySelector("input")!;
+const results = kpal.querySelector<HTMLElement>("#kp-results")!;
+const searchStatus = kpal.querySelector<HTMLElement>("#kp-status")!;
+kpal.querySelector("button")!.onclick = () => kpal.close();
+let searchRequest = 0;
+let searchTimer = 0;
+kpal.onclose = () => {
+  ++searchRequest;
+  clearTimeout(searchTimer);
+  results.replaceChildren();
+  searchInput.value = "";
+};
+
+type SearchHit = Awaited<ReturnType<typeof api.searchSessions>>["results"][number];
+function renderSearchResults(hits: SearchHit[], recent: boolean) {
+  results.replaceChildren();
+  for (const hit of hits.slice(0, 15)) {
+    const item = document.createElement("button");
+    item.className = "picker-item";
+    const project = projects.find(p => p.id === hit.project);
+    const title = document.createElement("strong");
+    title.textContent = hit.session_name;
+    item.append(title);
+    if (project) {
+      const folder = document.createElement("span");
+      folder.textContent = project.scratch ? "No project folder" : project.name;
+      item.append(folder);
     }
-  } catch { /* ignore */ }
+    if (hit.snippet && hit.snippet !== hit.session_name) {
+      const snippet = document.createElement("span");
+      snippet.className = "snippet";
+      snippet.textContent = hit.snippet;
+      item.append(snippet);
+    }
+    item.onclick = () => { kpal.close(); void loadSession(hit.session_id); };
+    results.append(item);
+  }
+  searchStatus.textContent = hits.length ? `${recent ? "Recent chats · " : ""}↑ ↓ to move · Enter to open · Esc to close`
+    : recent ? "No recent chats. Start a chat with Ctrl+N." : "No matches. Try a different name or phrase.";
+}
+
+function toggleKpal(force?: boolean): void {
+  if (force ?? !kpal.open) {
+    closePicker();
+    closeSlash();
+    closeRowMenu();
+    searchInput.value = "";
+    renderRecentChats();
+    kpal.showModal();
+    searchInput.focus();
+  } else kpal.close();
+}
+function renderRecentChats() {
+  const recent = sessions.filter(s => protectedHost || !s.route?.grant)
+    .sort((a, b) => b.created - a.created)
+    .map(s => ({ session_id: s.id, session_name: s.name, project: s.project, snippet: "" }));
+  renderSearchResults(recent, true);
+}
+kpal.onkeydown = ev => {
+  if (ev.key === "Escape" && !ev.isComposing) {
+    ev.preventDefault();
+    kpal.close();
+  } else navigateResults(ev, searchInput, results);
+};
+searchInput.addEventListener("input", () => {
+  const request = ++searchRequest;
+  const q = searchInput.value.trim();
+  clearTimeout(searchTimer);
+  if (!q) return renderRecentChats();
+  results.replaceChildren();
+  searchStatus.textContent = "Searching…";
+  searchTimer = window.setTimeout(async () => {
+    try {
+      const r = await api.searchSessions(q);
+      if (kpal.open && request === searchRequest) renderSearchResults(r.results, false);
+    } catch (e) {
+      if (kpal.open && request === searchRequest) searchStatus.textContent = `Could not search chats: ${e}`;
+    }
+  }, 120);
 });
-document.getElementById("kp-input")?.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") toggleKpal(false);
-});
-kpal.addEventListener("click", (e) => { if (e.target === kpal) toggleKpal(false); });
 document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === "k") { e.preventDefault(); toggleKpal(); }
+  if (e.defaultPrevented || e.isComposing || e.repeat || e.altKey || e.shiftKey) return;
+  if (document.querySelector("dialog[open]") && !kpal.open) return;
+  if (!e.ctrlKey && !e.metaKey) return;
+  const key = e.key.toLowerCase();
+  if (key === "k") { e.preventDefault(); toggleKpal(); }
+  if (kpal.open) return;
+  if (key === "m") { e.preventDefault(); openPicker(); }
+  if (key === ",") { e.preventDefault(); void openSettings(); }
+  if (key === "n") { e.preventDefault(); void newChat(); }
 });
 
-// Stop button in the activity strip: scoped to the chat on screen, not global.
-actSteer.addEventListener("click", () => void stopCurrent());
-
-void init();
+const workspaceReady = init();

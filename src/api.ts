@@ -17,11 +17,31 @@ export type ModelMeta = {
   reasoning_effort?: string | null;
 };
 
+export type ProviderMode = {
+  kind: "direct" | "azure" | "local" | "copilot" | "copilot_byok";
+  wire: "chat" | "responses";
+  auth: "key" | "entra" | "vault";
+  revision: number;
+  account: string;
+};
+
+/** A non-secret snapshot of what the composer showed, not authorization. */
+export type Destination = {
+  model: string;
+  provider: string;
+  mode: ProviderMode;
+  base_url: string;
+};
+
 export type ProviderItem = {
   id: string;
   name: string;
   base_url: string;
-  api_key: string;
+  mode: ProviderMode;
+  /** Write only. Saved credentials are never included in a response. */
+  api_key?: string;
+  has_key?: boolean;
+  key_action?: "keep" | "replace" | "remove";
   models: string[];
   context_window?: number | null;
   /** Per-model window and reasoning capability, keyed by model id. */
@@ -46,6 +66,8 @@ export type ModelChoice = {
   model: string;
   provider_id: string;
   provider_name: string;
+  kind: ProviderMode["kind"];
+  wire: ProviderMode["wire"];
   /** The window this model is budgeted against, after all fallbacks. */
   context_window: number;
   /** False when that number is only the global default rather than a real
@@ -57,8 +79,11 @@ export type ModelChoice = {
 };
 
 export type Config = {
+  revision: number;
   base_url: string;
-  api_key: string;
+  protected: boolean;
+  protected_host?: boolean;
+  key_entry_allowed?: boolean;
   model: string;
   temperature: number;
   system: string;
@@ -81,7 +106,7 @@ export type Config = {
 };
 
 
-export type EngineEvents =
+export type EngineEvents = { runId?: string; sequence?: number } & (
   | { type: "token"; text: string; sid: string }
   | { type: "tool_call"; sid: string; id: string; name: string; arguments: string; args?: Record<string, unknown> }
   | { type: "tool_result"; sid: string; id: string; name: string; success: boolean; output: string }
@@ -100,31 +125,39 @@ export type EngineEvents =
   // pane view has to know which chat it belongs to, and "the current chat" is
   // not an answer when a background chat is streaming into another tab.
   | { type: "chat_open"; sid: string }
-  | { type: "chat_switch"; sid: string; previous: string }
+  | { type: "chat_switch"; sid: string; previous: string });
 
 type Unlisten = () => void;
 
 let inTauri = false;
 try {
-  inTauri = !!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  // A preview inside another Tauri application can have its own unrelated
+  // bridge. Only talk to the native host on e's bundled or development origin.
+  const ownOrigin = location.hostname === "tauri.localhost" || location.protocol === "tauri:"
+    || (location.port === "1420" && ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname));
+  inTauri = ownOrigin && !!(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
 } catch {
   inTauri = false;
 }
 export const isTauri = inTauri;
 
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const mod = await import("@tauri-apps/api/core");
   return mod.invoke<T>(cmd, args);
 }
 
 export async function getConfig(): Promise<Config> {
-  if (!inTauri) return { base_url: "(browser preview)", api_key: "", model: "—", temperature: 1, system: "", workspace: ".", yolo: false, sandbox: false, task_worktrees: true, models: [], context_window: 1_000_000, provider_id: "", providers: [] };
+  if (!inTauri) return { revision: 0, base_url: "", protected: false, model: "", temperature: 0.7, system: "", workspace: "", yolo: false, sandbox: false, task_worktrees: true, models: [], context_window: 1_000_000, provider_id: "", providers: [], key_entry_allowed: false };
   return invoke<Config>("get_config");
 }
 
 export async function saveConfig(cfg: Config): Promise<void> {
-  if (!inTauri) return;
-  await invoke("save_config", { config: cfg });
+  if (!inTauri) throw new Error("Open e for Windows to save settings.");
+  await invoke("save_config", { config: cfg, revision: cfg.revision });
+}
+
+export async function copilotInstalled(): Promise<boolean> {
+  return inTauri && invoke<boolean>("copilot_installed");
 }
 
 /// Whether this machine can spawn MXC process containers — what Settings
@@ -146,13 +179,13 @@ export async function listModels(): Promise<ModelChoice[]> {
 /// whatever it advertises about each model's window and reasoning support.
 /// Returns an updated copy — nothing is saved until Settings is saved.
 export async function refreshModels(provider: ProviderItem): Promise<ProviderItem> {
-  if (!inTauri) return provider;
+  if (!inTauri) throw new Error("Open e for Windows to look up models.");
   return invoke<ProviderItem>("refresh_models", { provider });
 }
 
-export async function readAttachment(path: string): Promise<{ path: string; content: string }> {
+export async function readAttachment(sid: string, path: string): Promise<{ path: string; content: string }> {
   if (!inTauri) return { path, content: "" };
-  return invoke("read_attachment", { path });
+  return invoke("read_attachment", { sid, path });
 }
 
 export type ProjectMeta = { id: string; name: string; workspace: string; created: number; scratch?: boolean };
@@ -299,6 +332,9 @@ export type SessionMetaItem = {
   state?: string;
   project?: string;
   workspace?: string;
+  model?: string;
+  provider?: string;
+  route?: { model: string; provider: string; mode: ProviderMode; grant?: string; review?: { source: string; head: string; files: string[] } | null } | null;
   /// The chat's folder is not its project's folder — the project it belonged to
   /// was deleted, or it was pointed elsewhere. Computed by the backend so the
   /// sidebar and the agent's own context can never disagree.
@@ -332,9 +368,9 @@ export async function newSession(name?: string, workspace?: string, model?: stri
   return invoke("new_session", { name, workspace, model, provider, project });
 }
 
-export async function deleteSession(id: string): Promise<void> {
+export async function deleteSession(id: string, worktree?: string): Promise<void> {
   if (!inTauri) return;
-  await invoke("delete_session", { id });
+  await invoke("delete_session", { id, worktree: worktree ?? null });
 }
 
 export async function forkSession(id: string, name?: string): Promise<SessionMetaItem> {
@@ -349,9 +385,9 @@ export async function renameSession(id: string, name: string): Promise<boolean> 
 
 export type CompactResult = { messages: number; compacted: boolean; dropped?: number; stopped?: boolean };
 
-export async function compactSession(id: string): Promise<CompactResult> {
+export async function compactSession(id: string, target: Destination): Promise<CompactResult> {
   if (!inTauri) return { messages: 0, compacted: false };
-  return invoke("compact_session", { id });
+  return invoke("compact_session", { id, target });
 }
 
 /// Usable context window (tokens) for a chat's model, or the global one.
@@ -365,14 +401,14 @@ export async function switchSession(id: string): Promise<boolean> {
   return invoke("switch_session", { id });
 }
 
-export async function getSession(id: string): Promise<{ messages: { role: string; content: string; reasoning?: string; error?: string }[]; model: string; provider: string; running: boolean; context_estimate: number }> {
+export async function getSession(id: string): Promise<{ messages: { role: string; content: string; reasoning?: string; error?: string }[]; model: string; provider: string; route?: SessionMetaItem["route"]; review_current?: boolean | null; running: boolean; context_estimate: number }> {
   if (!inTauri) return { messages: [], model: "", provider: "", running: false, context_estimate: 0 };
   return invoke("get_session", { id });
 }
 
-export async function setSessionModel(id: string, model: string, provider?: string): Promise<void> {
+export async function setSessionModel(id: string, target: Destination): Promise<void> {
   if (!inTauri) return;
-  await invoke("set_session_model", { id, model, provider: provider || null });
+  await invoke("set_session_model", { id, target });
 }
 
 export async function getStatus
@@ -383,19 +419,14 @@ export async function getStatus
 
 /// Send a message to a specific chat. `sid` is always explicit so a message
 /// typed in one chat can never be delivered to another one.
-export async function sendText(sid: string, text: string, images: string[] = []): Promise<string> {
+export async function sendText(sid: string, text: string, images: string[], target: Destination): Promise<string> {
   if (!inTauri) throw new Error("not-running-in-tauri");
-  return invoke<string>("send_text", { text, images, sid });
+  return invoke<string>("send_text", { text, images, sid, target });
 }
 
 export async function cancelRun(sid?: string): Promise<boolean> {
   if (!inTauri) return false;
-  return invoke<boolean>("cancel_run", { sid: sid || null }).catch(() => false);
-}
-
-export async function clearSession(sid?: string): Promise<void> {
-  if (!inTauri) return;
-  await invoke("clear_session", { sid: sid || null });
+  return invoke<boolean>("cancel_run", { sid: sid || null });
 }
 
 /// The window's close button is intercepted in Rust; this fires so the UI can
@@ -475,14 +506,14 @@ export function onEngineEvent(cb: (ev: EngineEvents) => void): Unlisten {
     un.push(await evt.listen<{ sid: string; text: string }>("e:token", (e) => cb({ type: "token", ...e.payload })));
     un.push(await evt.listen<Record<string, string>>("e:tool_call", (e) => cb({ type: "tool_call", ...e.payload } as never)));
     un.push(await evt.listen<Record<string, unknown>>("e:tool_result", (e) => cb({ type: "tool_result", ...e.payload } as never)));
-    un.push(await evt.listen<{ sid: string }>("e:message_end", (e) => cb({ type: "message_end", sid: e.payload.sid })));
+    un.push(await evt.listen<{ sid: string }>("e:message_end", (e) => cb({ type: "message_end", ...e.payload })));
     un.push(await evt.listen<{ sid: string; text: string }>("e:reasoning", (e) => cb({ type: "reasoning", ...e.payload })));
     un.push(await evt.listen<{ sid: string; name: string; arguments: string }>("e:plugin_tool_call", (e) => cb({ type: "plugin_tool_call", ...e.payload })));
     un.push(await evt.listen<{ id: string; sid: string; tool: string; arguments: string }>("e:plugin_veto_request", (e) => cb({ type: "plugin_veto_request", ...e.payload })));
     un.push(await evt.listen<Record<string, unknown>>("e:summary", (e) => cb({ type: "summary", ...e.payload } as never)));;
     un.push(await evt.listen<Record<string, unknown>>("e:activity", (e) => cb({ type: "activity", ...e.payload } as never)));
     un.push(await evt.listen<Record<string, unknown>>("e:retry", (e) => cb({ type: "retry", ...e.payload } as never)));
-    un.push(await evt.listen<Record<string, unknown>>("e:done", (e) => cb({ type: "done", stopped: !!(e.payload as {stopped?:boolean}).stopped, sid: String((e.payload as {sid?:string}).sid || "") })));
+    un.push(await evt.listen<{ sid: string; stopped: boolean }>("e:done", (e) => cb({ type: "done", ...e.payload })));
     un.push(await evt.listen<{ id: string; sid: string; tool: string; preview: string }>("e:approval_request", (e) => cb({ type: "approval_request", ...e.payload })));
     un.push(await evt.listen<{ id: string; sid: string }>("e:approval_close", (e) => cb({ type: "approval_close", ...e.payload })));
     un.push(await evt.listen<{ sid: string; message: string }>("e:error", (e) => cb({ type: "error", ...e.payload })));
@@ -517,9 +548,9 @@ export type CodemodeRun = { sid: string; session: string; code: string; timeoutM
 /// veto, a denied approval, a failed tool — are results carrying the reason
 /// (`ok: false`), so a rejected invoke means the run itself is dead; both
 /// reject the script's promise, and must stay distinguishable.
-export async function codemodeToolCall(sid: string, session: string, name: string, args: Record<string, unknown>): Promise<{ ok: boolean; output: string }> {
+export async function codemodeToolCall(sid: string, session: string, callId: string, name: string, args: Record<string, unknown>): Promise<{ ok: boolean; output: string }> {
   if (!inTauri) return { ok: false, output: "not-running-in-tauri" };
-  return invoke("codemode_tool_call", { sid, session, name, arguments: args });
+  return invoke("codemode_tool_call", { sid, session, callId, name, arguments: args });
 }
 
 /// The run's one answer: the shaped transcript, or the failure text. Exactly
@@ -545,6 +576,12 @@ export function onCodemodeRun(cb: (run: CodemodeRun) => void): Unlisten {
     un = await evt.listen<CodemodeRun>("e:codemode_run", (e) => cb(e.payload));
   })();
   return () => un();
+}
+
+export async function onCodemodeClose(cb: (sid: string) => void): Promise<void> {
+  if (!inTauri) return;
+  const evt = await import("@tauri-apps/api/event");
+  await evt.listen<{ sid: string }>("e:codemode_close", e => cb(e.payload.sid));
 }
 
 // ---------- right pane: files ----------

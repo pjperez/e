@@ -129,7 +129,7 @@ impl ToolRegistry {
             // `shell` stays reserved even though it is no longer a built-in:
             // otherwise a plugin could quietly put a Bash-capable generic shell
             // back into the agent's advertised tool set.
-            if self.get(&d.name).is_some() || d.name == "shell" {
+            if self.get(&d.name).is_some() || d.name == "shell" || super::integrations::reserved(&d.name) {
                 refused.push(format!("{owner}: tool '{}' is already a built-in tool", d.name));
                 continue;
             }
@@ -197,6 +197,10 @@ impl ToolRegistry {
 
     /// OpenAI `tools` schema describing every registered tool with its params.
     pub fn openai_schema(&self, ctx: &ToolContext) -> Vec<Value> {
+        self.filtered_schema(ctx, |_| true)
+    }
+
+    pub(crate) fn filtered_schema(&self, ctx: &ToolContext, allowed: impl Fn(&str) -> bool) -> Vec<Value> {
         let entries: Vec<(String, Arc<dyn Tool>)> = self
             .tools
             .lock()
@@ -204,6 +208,7 @@ impl ToolRegistry {
             .unwrap_or_default();
         let mut schema: Vec<Value> = entries
             .iter()
+            .filter(|(name, _)| allowed(name))
             .map(|(name, t)| {
                 let params = t.parameters_for(ctx);
                 let mut s = json!({
@@ -231,6 +236,7 @@ impl ToolRegistry {
         let plugins: Vec<crate::engine::plugins::PluginToolDef> =
             self.plugin_tools.lock().map(|p| p.clone()).unwrap_or_default();
         for def in &plugins {
+            if !allowed(&def.name) { continue; }
             let params = if def.parameters.is_null() {
                 json!({ "type": "object" })
             } else {
@@ -322,9 +328,9 @@ impl Tool for PowerShellTool {
         let cwd = ctx.dir()?;
         if args.get("background").and_then(|b| b.as_bool()).unwrap_or(false) {
             let id = if ctx.sandbox {
-                jobs::start_contained(&cwd, &cmd)?
+                jobs::start_contained_for(&ctx.session, &cwd, &cmd)?
             } else {
-                jobs::start(&cwd, &cmd)?
+                jobs::start_for(&ctx.session, &cwd, &cmd)?
             };
             return Ok(format!(
                 "[job {id}] started in the background; the command keeps running.\nPoll with process_poll(id=\"{id}\", wait_ms=20000) for progress — its wait blocks so one long poll beats many short ones — and stop it with process_kill(id=\"{id}\") if needed."
@@ -428,11 +434,11 @@ impl Tool for ProcessPollTool {
             "required": ["id"]
         })
     }
-    fn run(&self, _ctx: &ToolContext, args: Value) -> ToolResult {
+    fn run(&self, ctx: &ToolContext, args: Value) -> ToolResult {
         let id = args.get("id").and_then(|i| i.as_str()).ok_or("missing 'id'")?;
         let wait_ms = args.get("wait_ms").and_then(|w| w.as_u64()).unwrap_or(20_000);
         let wait = std::time::Duration::from_millis(wait_ms.clamp(0, jobs::MAX_WAIT.as_millis() as u64));
-        jobs::poll(id, wait)
+        jobs::poll_for(&ctx.session, id, wait)
     }
 }
 
@@ -454,9 +460,9 @@ impl Tool for ProcessKillTool {
             "required": ["id"]
         })
     }
-    fn run(&self, _ctx: &ToolContext, args: Value) -> ToolResult {
+    fn run(&self, ctx: &ToolContext, args: Value) -> ToolResult {
         let id = args.get("id").and_then(|i| i.as_str()).ok_or("missing 'id'")?;
-        jobs::kill(id)
+        jobs::kill_for(&ctx.session, id)
     }
 }
 
@@ -492,12 +498,13 @@ impl Tool for ReadFileTool {
         if meta.is_dir() {
             return Err(format!("{path} is a directory, use list_dir"));
         }
-        let data = std::fs::read(&full).map_err(|e| format!("{path}: {e}"))?;
+        use std::io::Read;
+        let mut data = Vec::new();
+        std::fs::File::open(&full).and_then(|f| f.take(MAX_FILE).read_to_end(&mut data))
+            .map_err(|e| format!("{path}: {e}"))?;
         let mut text = String::from_utf8_lossy(&data).to_string();
-        if data.len() as u64 > MAX_FILE {
-            let keep = MAX_FILE as usize;
-            text.truncate(keep);
-            text.push_str(&format!("\n… (truncated {} bytes)", data.len() - keep));
+        if meta.len() > MAX_FILE {
+            text.push_str(&format!("\n… (truncated {} bytes)", meta.len() - MAX_FILE));
         }
         Ok(text)
     }
@@ -814,9 +821,16 @@ mod tests {
         assert!(ok, "{out}");
         let id = extract_id(&out);
 
-        // Poll blocks for new output / exit and reports both.
-        let (ok, poll_out) = run_tool(&reg, &ctx(dir.to_str().unwrap()), "process_poll", json!({ "id": id, "wait_ms": 20000 }));
-        assert!(ok, "{poll_out}");
+        // A poll may wake for output before the process has exited.
+        assert!(jobs::poll_for("different-chat", &id, std::time::Duration::ZERO).is_err());
+        assert!(jobs::kill_for("different-chat", &id).is_err());
+        let mut poll_out = String::new();
+        for _ in 0..3 {
+            let (ok, output) = run_tool(&reg, &ctx(dir.to_str().unwrap()), "process_poll", json!({ "id": id, "wait_ms": 20000 }));
+            assert!(ok, "{output}");
+            poll_out.push_str(&output);
+            if output.contains("exited with code") { break; }
+        }
         assert!(poll_out.contains("exited with code 0"), "{poll_out}");
         assert!(poll_out.contains("cycle-marker"), "{poll_out}");
     }

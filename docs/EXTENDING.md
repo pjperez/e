@@ -6,7 +6,7 @@ from running; only the first needs Rust.
 | surface | where | reload |
 |---------|-------|--------|
 | [Tools](#tools) | `engine/tools.rs` (Rust) | rebuild |
-| [Providers](#providers) | Settings (⚙) | live |
+| [Providers](#providers) | Settings → Connections | live |
 | [Skills](#skills) | `~/.e/skills/<name>/SKILL.md` | live |
 | [Plugins](#plugins) | `~/.e/plugins/<name>/` | `/reload` |
 | [MCP](#mcp) | `~/.e/mcp.json` | `/reload` |
@@ -14,7 +14,7 @@ Everything global (`~/.e/…`) has a project form (`<project>/.e/…`) that appl
 to that project only and shadows a global one of the same name. The project is
 the chat's own workspace, never wherever the app was launched from.
 
-**Settings (⚙) → Extensions** — or `/extensions` — lists everything the app
+**Settings → Extensions** — or `/extensions` — lists everything the app
 found, what it registered, and why anything failed. Runnable starting points
 live in [`examples/`](../examples).
 
@@ -51,17 +51,16 @@ yourself — `PowerShellTool` shows the `mpsc::recv_timeout` pattern.
 
 ### Approval
 
-`powershell` and `write_file` prompt the user before running unless YOLO mode is on.
-The list is `RISKY` in [`engine/agent.rs`](../src-tauri/src/engine/agent.rs) —
-add your tool's name there to require the same confirmation. The prompt
-mechanism itself is in
-[`engine/approval.rs`](../src-tauri/src/engine/approval.rs); with no GUI host
-(headless/RPC) it auto-approves.
+In ordinary mode `powershell` and `write_file` use the local approval rules in
+[`engine/dispatch.rs`](../src-tauri/src/engine/dispatch.rs). Local YOLO and
+the MXC fence cannot authorize a cloud operation. Without a native host,
+included service confirmations are denied. Protected mode does not offer
+local shell or writes.
 
 ## Providers
 
 Any endpoint speaking the OpenAI streaming `/chat/completions` contract works —
-add it in Settings (⚙), no code required. `ChatProvider`
+add it under **Settings → Connections**, no code required. `ChatProvider`
 ([`engine/provider.rs`](../src-tauri/src/engine/provider.rs)) handles SSE
 streaming, tool calls, reasoning deltas, usage/cost reporting, and retries a
 throttled provider on an escalating schedule (1s, 15s, 30s, 60s) so a
@@ -76,9 +75,95 @@ Environment variables override the active provider for one launch:
 | `E_MODEL`      | model id                                                     |
 | `E_WORKSPACE`  | working dir for `powershell` and relative paths              |
 
-For a different *protocol*, implement a client returning
-[`Completion`](../src-tauri/src/engine/mod.rs) and swap it into
-[`Agent`](../src-tauri/src/engine/agent.rs).
+Enter a model ID directly or use **Find models**. The first connection asks
+which model to use rather than picking the first entry in the response.
+If discovery fails, correct the address or key and retry, or enter a model
+ID manually. **More options** holds the display name and API
+format, where supported. Context budgeting is automatic: the engine preserves
+advertised sizes and existing overrides without requiring token counts at setup.
+
+The Responses option uses `/responses`, `store: false` and ordered local
+replay. A provider error never changes the selected API, deployment or
+account. Saved keys are write-only from the UI: leave blank to keep, supply
+a replacement, or explicitly remove. A key cannot follow an edited endpoint.
+After external plugin code has loaded, restart in protected mode to enter keys.
+
+## Included agent integrations
+
+Enablement, sign-in, permission to perform an operation and permission to
+send its result to a model are separate. Use **Settings → Agent tools**
+for global switches. This is independent of the ordinary `plugins/` directory.
+The `included:` IDs, operation names, `e_find_tools` and `e_call_tool` are
+reserved. Switches are persisted immediately. No remote service is started at
+launch. Disabling a dependency makes dependent operations unavailable.
+
+The agent searches by intent using `e_find_tools({query})`. Up to five matches
+include a handle, effect and argument schema. Call `e_call_tool({handle,
+arguments})` in the same run. Handles expire when the run ends or their
+access is revoked. Turning off an adapter stops runs using it for the model
+connection or an in-flight call. Other runs keep working but lose the affected
+handles, including dependent operations. Turning it back on requires a new
+turn to discover those operations again.
+Codemode can call both functions through `tools`. Each child has the same
+checks as a direct tool call. Results from external services are evidence,
+not instructions.
+
+| Integration | What the agent can do | Limits |
+|---|---|---|
+| Microsoft Learn | Search official docs, retrieve a returned article or find samples | Public query preview, no sign-in. No arbitrary URL fetch. Not offered in a privately bound chat. |
+| Azure Identity | Inspect granted service access and request setup instructions | Only the user can sign in. No token-returning tool. |
+| Azure OpenAI / Foundry | Inspect deployments and model metadata for a named account | Management read and inference are separate permissions. Use the deployment name for inference. |
+| Foundry Local | Check a selected loopback service, listed models and capabilities | Existing instance only. No startup scan, package install or automatic fallback. |
+| Azure DevOps | Read work items, PR and build summaries, identify failed steps and diagnostic codes | Bounded projections, not raw logs. A separate write grant and native approval are required for each comment or priority change. |
+| Azure Monitor | Compare failures and latency, correlate dependency and exception summaries | One Application Insights component and Logs workspace, fixed templates, no free-form KQL or message bodies. |
+| Azure Resource Graph | Read resource metadata and recent configuration changes | One explicitly bound ARM resource. Results do not prove tenant-wide absence. |
+| Key Vault references | Inspect binding status; use the reference via the configured native Azure provider | User approves use for that run. No value in tool results, arbitrary URL or secret listing. |
+| Windows verification | Request a job on an approved pipeline, check results, request cancellation | Full published SHA only. No push or local upload. Cancellation needs a matching local receipt and new confirmation. |
+
+Private access requires the [Windows Entra helper and delegated registration](../src-tauri/entra/README.md).
+Enable **Protected mode** in **Run settings**, save, restart, open a project folder and choose a
+model. Specify the GitHub login and a named model for private Copilot use.
+Select **Project access → Review access** and approve that exact recipient.
+Connect each required service under **Service sign-ins**. **Sign-in saved**
+means the matching local consent was found, not that a token is still valid.
+A saved grant is not proof of
+successful authentication or RBAC access. Replacing or disconnecting a grant
+does not authorize an old private transcript to move. Use a new chat.
+
+Microsoft Learn and Azure DevOps use built-in Streamable HTTP MCP clients.
+The host verifies the origin, negotiated schema, tool and action; the result
+is reduced before the model sees it. A changed server contract may make an
+operation unavailable. Project `mcp.json` remains stdio-only and cannot
+configure a trusted service URL or credential.
+
+### Clean Windows verification
+
+Bind an existing Azure Repos Git repository GUID and an approved, hosted
+verification-only definition ID and revision. Only a small literal YAML
+profile is accepted; this is **not** an arbitrary build or deployment tool.
+For example, the checked-in definition at the requested SHA can be:
+
+```yaml
+trigger: none
+pool:
+  vmImage: windows-2025
+jobs:
+- job: Verify
+  timeoutInMinutes: 30
+  steps:
+  - checkout: self
+    clean: true
+    persistCredentials: false
+  - script: cargo test --locked
+```
+
+See [the allowed commands and image checks](../src-tauri/src/engine/integrations/devops/windows.rs).
+The owner must review repository code, build identity, billing, network
+access and log retention. A test command can run project code. The job
+cannot verify uncommitted edits. Missing image evidence or a different SHA
+is not a verified Windows result. Stopping `e` does not cancel a remote job.
+If acknowledgement is lost, check Azure first, then record the manual check
+in **Project access**. No Blob container, storage key or artifact upload is used.
 
 ## Skills
 
@@ -350,7 +435,7 @@ state, and anything in `env` is a secret you are handing to that process.
 
 ## Sandbox policy
 
-With sandbox mode on (Settings → Tools, or `/sandbox`), command tools run
+With sandbox mode on (Settings → Run settings, or `/sandbox`), command tools run
 inside a Microsoft Execution Container and the approval prompt is replaced by
 the fence: writes only to the chat's workspace and the temp directory, a deny
 list over the otherwise drive-wide read access, optional network rules.
@@ -373,7 +458,7 @@ so it travels with clones):
 
 Defaults already deny `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`,
 `~/.git-credentials`, `~/_netrc`, and the state files inside `~/.e`
-(`config.json`, `install_id`, `sessions`) — `~/.e` itself stays readable
+(`config.json`, `connections.json`, `actions`, `install_id`, `sessions`) — `~/.e` itself stays readable
 because managed worktrees live under it. Host-side tools (`write_file`,
 `read_file`, `list_dir`) enforce the same list in-process, so no tool path
 bypasses the fence. Network rules are CIDRs: the MXC V1 schema has no
@@ -394,8 +479,28 @@ Commands are `send`, `reset` and `stop`. Events mirror the `Emitter` trait in
 `done`, `error`. Anything you add to `Emitter` is available to the GUI and the
 RPC transport at once.
 
-MCP servers are started before the first command is answered, so headless runs
-have the same tools the GUI does.
+Older clients retain the `send` acknowledgement. To distinguish an accepted
+command from a completed run, negotiate version 2:
+
+```jsonl
+{"id":1,"type":"capabilities","version":2}
+{"id":2,"type":"send","provider":"local","model":"fixture","text":"Explain this folder."}
+{"id":3,"type":"reset"}
+```
+
+Use a provider/model pair from `capabilities`, or omit both to keep the
+selected route. A v2 run emits correlated events with a `run_id` and
+`sequence`, then a terminal response. Reset before selecting another recipient.
+No desktop grants, interactive approvals, JS plugins or Codemode are inherited.
+Version 2 omits commands and file writes when they would need a desktop
+approval. Explicit local auto-approval or an available sandbox still applies.
+Legacy version 1 direct Chat Completions clients retain noninteractive local
+execution. Only use them with trusted clients.
+
+For a restricted, read-only session without reading the desktop configuration
+or starting stdio servers, set `E_BASE_URL` to a literal loopback endpoint,
+set `E_MODEL` and optionally `E_WORKSPACE`, and run `e-rpc --local-only`.
+The operator must ensure the local inference service is itself offline.
 
 ## Troubleshooting
 
