@@ -43,6 +43,7 @@ impl Run {
                 session,
                 workspace: cfg.workspace.clone().into(),
                 sandbox: cfg.sandbox && !access.restricted() && super::mxc::available(),
+                cancelled: cancelled.clone(),
             },
             cancelled,
             access,

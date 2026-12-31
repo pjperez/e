@@ -51,7 +51,7 @@ yourself — `PowerShellTool` shows the `mpsc::recv_timeout` pattern.
 
 ### Approval
 
-In ordinary mode `powershell` and `write_file` use the local approval rules in
+In ordinary mode `powershell`, `write_file` and `edit_file` use the local approval rules in
 [`engine/dispatch.rs`](../src-tauri/src/engine/dispatch.rs). Local YOLO and
 the MXC fence cannot authorize a cloud operation. Without a native host,
 included service confirmations are denied. Protected mode does not offer
@@ -63,8 +63,18 @@ Any endpoint speaking the OpenAI streaming `/chat/completions` contract works �
 add it under **Settings → Connections**, no code required. `ChatProvider`
 ([`engine/provider.rs`](../src-tauri/src/engine/provider.rs)) handles SSE
 streaming, tool calls, reasoning deltas, usage/cost reporting, and retries a
-throttled provider on an escalating schedule (1s, 15s, 30s, 60s) so a
-per-minute rate limit is waited out rather than expired inside.
+throttled provider on an escalating schedule (1s, 15s, 30s, 60s) when it
+doesn't report a reset time. Chats using the same endpoint, key, and model
+share the cooldown, even if the request that hit the limit stops. e honors
+`Retry-After` (seconds or an HTTP date) and the `retry-after-ms` and
+`x-ms-retry-after-ms` headers. It reports quota exhaustion without retrying,
+and reports long cooldowns instead of keeping a chat waiting through them.
+Failed requests record the provider's rate-limit, quota and request-id
+headers, so the error card says which limit was hit.
+
+Every step of a run resends the whole conversation, so the agent checks before
+each request, mid-run included, and compacts history once it reaches 85% of
+the model's context window.
 
 Environment variables override the active provider for one launch:
 
@@ -356,6 +366,7 @@ killed when the tab closes, the chat is deleted, or the app exits.
 | `message_end` | `{ sid }` |
 | `activity` | `{ sid, phase, tool, step }` |
 | `retry` | `{ sid, attempt, max, delayMs, status, reason }` |
+| `compacted` | `{ sid }` — older history was replaced by a summary mid-run |
 | `summary` | `{ sid, steps, tools, stopped, tokensIn, tokensOut, contextTokens, cost, error }` |
 | `done` | `{ sid, stopped }` |
 | `error` | `{ sid, message }` |
@@ -475,9 +486,9 @@ echo '{"id":1,"type":"send","text":"list the repo"}' | e-rpc
 
 Commands are `send`, `reset` and `stop`. Events mirror the `Emitter` trait in
 [`engine/mod.rs`](../src-tauri/src/engine/mod.rs): `token`, `reasoning`,
-`activity`, `retry`, `tool_call`, `tool_result`, `message_end`, `summary`,
-`done`, `error`. Anything you add to `Emitter` is available to the GUI and the
-RPC transport at once.
+`activity`, `retry`, `compacted`, `tool_call`, `tool_result`, `message_end`,
+`summary`, `done`, `error`. Anything you add to `Emitter` is available to the
+GUI and the RPC transport at once.
 
 Older clients retain the `send` acknowledgement. To distinguish an accepted
 command from a completed run, negotiate version 2:

@@ -592,11 +592,14 @@ function updateInputState(): void {
 type ErrInfo = { title: string; hint: string; code: string; tags: string[]; raw: string };
 
 function explainError(raw: string): ErrInfo {
-  const code = /returned (\d{3})/.exec(raw)?.[1] || "";
-  const brace = raw.indexOf("{");
+  // Provider headers ride on a trailing line; they stay in `raw` for Details
+  // but must not break parsing of the response body.
+  const [main, headers = ""] = raw.split("\n[provider headers] ");
+  const code = /returned (\d{3})/.exec(main)?.[1] || "";
+  const brace = main.indexOf("{");
   let data: Record<string, unknown> | null = null;
   if (brace >= 0) {
-    try { data = JSON.parse(raw.slice(brace)) as Record<string, unknown>; } catch { data = null; }
+    try { data = JSON.parse(main.slice(brace)) as Record<string, unknown>; } catch { data = null; }
   }
   const pick = (o: unknown, k: string): unknown => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined);
   const extra = pick(data, "extra_fields");
@@ -622,6 +625,19 @@ function explainError(raw: string): ErrInfo {
   } else if (/^workspace folder does not exist/i.test(raw)) {
     title = "Workspace folder is missing";
     hint = raw.replace(/^workspace folder does not exist:\s*/i, "Folder: ");
+  } else if (code === "429") {
+    const quota = /^provider returned 429[^:]* \(quota exhausted\):/.test(main);
+    const wait = /^provider returned 429[^:]* \(retry after (\d+)s\):/.exec(main)?.[1];
+    const body = main.slice(main.indexOf(": ") + 2).trim();
+    const reason = message || (body.startsWith("{") ? "" : body);
+    title = quota ? "Provider quota exhausted" : "Rate limited";
+    const advice = quota
+      ? "Wait for the quota to reset, or switch models or providers."
+      : wait
+        ? `Wait at least ${wait}s before sending again, or switch models.`
+        : "Wait before sending again, or switch models.";
+    const limits = headers ? `Provider limits: ${headers}` : "";
+    hint = [reason, advice, limits].filter(Boolean).join(" ");
   } else if (/insufficient tool messages|must be followed by tool messages|tool_call_id/i.test(raw)) {
     // History with a tool call that never got a result — the app was closed or
     // crashed mid-tool. Every later send replays it and fails identically, so
@@ -634,9 +650,6 @@ function explainError(raw: string): ErrInfo {
   } else if (/timed out/i.test(raw)) {
     title = "Timed out";
     hint = hint || "The provider took too long to respond.";
-  } else if (code === "429") {
-    title = "Rate limited";
-    hint = "The provider is still throttling after several automatic retries — wait a bit before sending again, or switch model.";
   } else if (code === "401" || code === "403") {
     title = "Authentication failed";
     hint = "Check the connection’s credentials and any required project sign-ins.";
@@ -806,7 +819,8 @@ function tickTimer(): void {
 /// attempt is coming. Recomputed per tick so it counts down.
 function retryLabel(r: NonNullable<ChatUI["retry"]>): string {
   const left = Math.max(0, r.until - Date.now());
-  const when = left > 0 ? `retrying in ${Math.ceil(left / 1000)}s` : "retrying…";
+  const action = r.attempt ? "retrying" : "starting";
+  const when = left > 0 ? `${action} in ${Math.ceil(left / 1000)}s` : `${action}…`;
   return `${r.reason} — ${when} (attempt ${r.attempt + 1} of ${r.max})`;
 }
 

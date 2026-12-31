@@ -1147,6 +1147,10 @@ pub fn tool_preview(tc: &crate::engine::ToolCall) -> String {
         if let (Some(path), Some(content)) = (args["path"].as_str(), args["content"].as_str()) {
             return format!("Write to {path:?}\n\n{content}");
         }
+    } else if tc.name == "edit_file" {
+        if let (Some(path), Some(old), Some(new)) = (args["path"].as_str(), args["old_string"].as_str(), args["new_string"].as_str()) {
+            return format!("Edit {path:?}\n\nReplace:\n{old}\n\nWith:\n{new}");
+        }
     }
     args.to_string()
 }

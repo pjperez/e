@@ -1,7 +1,11 @@
 use crate::engine::{Completion, Msg, Part, ToolCall};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::{json, Value};
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 mod responses;
 
@@ -19,9 +23,7 @@ const BACKOFF_STEPS: [Duration; 4] = [
     Duration::from_secs(30),
     Duration::from_secs(60),
 ];
-/// Longest we are willing to sit on a retry. A provider asking for more than
-/// this via `Retry-After` isn't throttling us for a moment, it's shut for the
-/// hour — waiting it out silently would look like a hang, so we surface it.
+/// Long waits are surfaced as errors, including the requested delay.
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// How long a connected-but-silent provider is given before we call it dead.
 /// `connect_timeout` only covers getting the socket up; once a provider has
@@ -34,6 +36,40 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often a pending network await is interrupted to look at the cancel
 /// flag. Short enough that Stop feels immediate, long enough to be free.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Chats (and their compactions) have separate clients and runtimes. Share
+/// cooldowns for the same endpoint, credential and model, without retaining
+/// a key in the map or blocking unrelated models.
+struct RateLimits {
+    scope: RandomState,
+    deadlines: Mutex<HashMap<u64, Instant>>,
+}
+
+static RATE_LIMITS: LazyLock<RateLimits> = LazyLock::new(|| RateLimits {
+    scope: RandomState::new(),
+    deadlines: Mutex::new(HashMap::new()),
+});
+
+impl RateLimits {
+    fn delay(&self, scope: u64) -> Duration {
+        self.deadlines.lock().expect("rate limit deadlines")
+            .get(&scope)
+            .map(|until| until.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    }
+
+    fn defer(&self, scope: u64, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(until) = now.checked_add(delay) else { return };
+        let mut deadlines = self.deadlines.lock().expect("rate limit deadlines");
+        deadlines.retain(|_, deadline| *deadline > now);
+        let deadline = deadlines.entry(scope).or_insert(until);
+        *deadline = (*deadline).max(until);
+    }
+}
 
 /// Outcome of awaiting a network future that must stay interruptible.
 enum Guarded<T> {
@@ -108,7 +144,7 @@ fn reported_cost(usage: &Value) -> Option<f64> {
 /// say what is happening and how long the wait is instead of freezing on
 /// "thinking…".
 pub struct RetryNotice {
-    /// Which attempt just failed, 1-based.
+    /// How many attempts have been made, zero if waiting to send the first.
     pub attempt: u32,
     /// Total attempts this request gets, including the first.
     pub max_attempts: u32,
@@ -342,11 +378,30 @@ impl ChatProvider {
         };
         let max_attempts = MAX_RETRIES + 1;
         let mut attempt: u32 = 0;
+        let scope = RATE_LIMITS.scope.hash_one((&self.base_url, &self.api_key, &self.model));
 
         // Retries live here, before a single byte of the response body has been
         // read: once tokens start flowing they have already been shown, and
         // replaying the request would duplicate them.
         let resp = loop {
+            loop {
+                let delay = RATE_LIMITS.delay(scope);
+                if delay.is_zero() {
+                    break;
+                }
+                if delay > BACKOFF_CAP {
+                    return Err(format!(
+                        "provider returned 429 Too Many Requests{}: provider cooldown from an earlier request",
+                        retry_after_detail(delay),
+                    ));
+                }
+                // Other chats may be waiting on this same deadline.
+                let delay = delay + Duration::from_millis(jitter_ms(250));
+                on_retry(&RetryNotice { attempt, max_attempts, delay, status: 429, reason: "rate limited".into() });
+                if !sleep_cancellable(delay, cancelled).await {
+                    return Ok(empty_completion());
+                }
+            }
             attempt += 1;
             let mut req = self.client.post(self.url()).header("Accept", "text/event-stream");
             // Identify the conversation on every attempt — retries included —
@@ -399,12 +454,24 @@ impl ChatProvider {
                 break resp;
             }
 
-            let asked = retry_after(resp.headers());
             // Errors become transcript entries. Never echo a body, Location
-            // header, or reqwest error (which can include the private URL).
-            drop(resp);
+            // header, or reqwest error (which can include the private URL);
+            // the body is read only to classify the failure.
             let code = status.as_u16();
-            let fail = || {
+            let throttled = code == 429;
+            let headers = diagnostic_headers(resp.headers());
+            let asked = if throttled {
+                rate_limit_delay(resp.headers())
+            } else {
+                retry_after(resp.headers())
+            };
+            let text = match guarded(resp.text(), cancelled).await {
+                Guarded::Ready(Ok(text)) => text,
+                Guarded::Ready(Err(e)) => format!("could not read provider error: {e}"),
+                Guarded::Cancelled => return Ok(empty_completion()),
+                Guarded::Stalled => "timed out reading provider error".into(),
+            };
+            let fail = |detail: &str, said: Option<String>| {
                 let retried = attempt - 1;
                 let note = if retried > 0 {
                     format!(" after {retried} {}", if retried == 1 { "retry" } else { "retries" })
@@ -417,21 +484,34 @@ impl ChatProvider {
                     429 => ": rate limited; slow down and retry later",
                     _ => "",
                 };
-                Err(format!("provider returned {status}{note}{hint}"))
+                match said {
+                    Some(m) => Err(format!("provider returned {status}{note}{detail}: {m}{headers}")),
+                    None => Err(format!("provider returned {status}{note}{detail}{hint}{headers}")),
+                }
             };
 
-            // 429 is the throttle; 5xx is the same class of transient failure
-            // (overloaded/gateway) and clears on its own just as often. Every
-            // other 4xx is our fault and repeating it verbatim can't help.
-            if !(code == 429 || status.is_server_error()) || attempt >= max_attempts {
-                return fail();
+            if throttled && quota_exhausted(&text) {
+                return fail(" (quota exhausted)", provider_message(&text));
             }
-            let delay = match asked {
-                // Honour the provider's own number when it's a wait worth
-                // sitting through, and give up rather than pretend otherwise.
-                Some(d) if d > BACKOFF_CAP => return fail(),
-                Some(d) => d,
-                None => backoff_delay(attempt),
+            if !(throttled || status.is_server_error()) {
+                return fail("", None);
+            }
+            let delay = asked.unwrap_or_else(|| backoff_delay(attempt));
+            if throttled {
+                // Keep the cooldown even when this call gives up. A provider's
+                // explicit reset can be longer than we'll keep a chat waiting.
+                RATE_LIMITS.defer(scope, asked.unwrap_or(delay.min(BACKOFF_CAP)));
+            }
+            if let Some(wait) = asked.filter(|d| *d > BACKOFF_CAP) {
+                return fail(&retry_after_detail(wait), None);
+            }
+            if attempt >= max_attempts {
+                return fail("", None);
+            }
+            let delay = if throttled && asked.is_some() && !delay.is_zero() {
+                delay + Duration::from_millis(jitter_ms(250))
+            } else {
+                delay
             };
 
             on_retry(&RetryNotice {
@@ -439,7 +519,7 @@ impl ChatProvider {
                 max_attempts,
                 delay,
                 status: code,
-                reason: if code == 429 { "rate limited".into() } else { "provider unavailable".into() },
+                reason: if throttled { "rate limited".into() } else { "provider unavailable".into() },
             });
 
             if !sleep_cancellable(delay, cancelled).await {
@@ -546,18 +626,87 @@ impl ChatProvider {
     }
 }
 
-/// How long the provider asked us to wait, when it said so.
-///
-/// Only the delta-seconds form of `Retry-After` is honoured; the HTTP-date form
-/// needs a date parser and is vanishingly rare on these APIs, so it falls
-/// through to plain backoff rather than pulling in a dependency.
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs: f64 = raw.parse().ok()?;
-    if !secs.is_finite() || secs < 0.0 {
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    numeric_delay(raw, 1000.0).or_else(|| {
+        let until = httpdate::parse_http_date(raw).ok()?;
+        Some(until.duration_since(SystemTime::now()).unwrap_or_default())
+    })
+}
+
+fn numeric_delay(raw: &str, millis_per_unit: f64) -> Option<Duration> {
+    let value: f64 = raw.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
         return None;
     }
-    Some(Duration::from_millis((secs * 1000.0) as u64))
+    Some(Duration::from_millis((value * millis_per_unit).ceil() as u64))
+}
+
+fn retry_after_detail(delay: Duration) -> String {
+    format!(" (retry after {}s)", delay.as_secs_f64().ceil())
+}
+
+/// Starts the line of provider headers appended to a failed request's error.
+pub const HEADERS_NOTE: &str = "\n[provider headers] ";
+
+/// The headers that say which limit a provider applied, and the request id
+/// its support needs, so a failure records more than its status line.
+fn diagnostic_headers(headers: &HeaderMap) -> String {
+    let mut found: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            ["ratelimit", "rate-limit", "retry-after", "quota"].iter().any(|k| n.contains(k))
+                || n.ends_with("request-id")
+                || n.ends_with("trace-id")
+        })
+        .filter_map(|(name, value)| Some(format!("{name}={}", truncate(value.to_str().ok()?.trim(), 120))))
+        .take(16)
+        .collect();
+    if found.is_empty() {
+        return String::new();
+    }
+    found.sort();
+    format!("{HEADERS_NOTE}{}", found.join("; "))
+}
+
+fn rate_limit_delay(headers: &HeaderMap) -> Option<Duration> {
+    ["retry-after-ms", "x-ms-retry-after-ms"].iter().filter_map(|name| {
+        numeric_delay(headers.get(*name)?.to_str().ok()?.trim(), 1.0)
+    }).chain(retry_after(headers)).max()
+}
+
+/// The provider's own error message, for a failure the user must act on
+/// (an exhausted plan says when it resets). Only the message field, never the
+/// raw body, and nothing that looks like a URL.
+fn provider_message(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let m = v["error"]["message"].as_str().or_else(|| v["message"].as_str())?.trim();
+    if m.is_empty() || m.contains("://") {
+        return None;
+    }
+    Some(truncate(m, 300))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max).collect();
+    t.push('…');
+    t
+}
+
+fn quota_exhausted(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    [&v, &v["error"]].iter().any(|error| {
+        ["type", "code"].iter().any(|field| matches!(error[*field].as_str(),
+            // Z.ai: 1308 = 5-hour/weekly plan limit, 1310 = plan quota spent,
+            // 1113 = no balance. None of these clear by retrying.
+            Some("GoUsageLimitError" | "insufficient_quota" | "billing_hard_limit_reached" | "usage_limit_reached"
+                | "1308" | "1310" | "1113")
+        ))
+    })
 }
 
 /// The wait before `attempt`'s successor, taken from [`BACKOFF_STEPS`] with a
@@ -981,11 +1130,17 @@ mod tests {
 
     #[test]
     fn an_unparseable_retry_after_falls_back_to_backoff() {
-        // The HTTP-date form and any junk must yield None rather than a wait of
-        // zero, which would hammer the provider that just throttled us.
-        assert_eq!(retry_after(&header_map("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(retry_after(&header_map("at some point")), None);
         assert_eq!(retry_after(&header_map("-3")), None);
         assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn retry_after_accepts_http_dates_without_retrying_early() {
+        let reset = SystemTime::now() + Duration::from_secs(30);
+        let after = httpdate::fmt_http_date(reset);
+        let got = retry_after(&header_map(&after)).expect("date is a valid Retry-After");
+        assert!(got > Duration::from_secs(28) && got <= Duration::from_secs(30), "{got:?}");
     }
 
     #[test]

@@ -116,9 +116,21 @@ across concurrently running sessions behind a mutex, and lookups clone the
 `Arc<dyn Tool>` out before the tool runs, so a slow tool never blocks another
 session.
 
-Built-ins: `powershell`, `read_file`, `write_file`, `list_dir`, `skills`,
-`codemode`. See [EXTENDING.md](EXTENDING.md) for the trait and a worked
-example.
+Built-ins: `powershell`, `process_poll`, `process_kill`, `read_file`,
+`write_file`, `edit_file`, `list_dir`, `skills`, `codemode`. See
+[EXTENDING.md](EXTENDING.md) for the trait and a worked example.
+
+Chat APIs are stateless, so every model call resends the conversation, and
+the transcript is exactly what is sent — nothing is rewritten or dropped
+behind the user's back (Pi's rule). Size is controlled where output is
+produced instead: every tool result is capped at 2000 lines / 50KB
+(`tools::cap_output`; command output keeps its tail, anything else its head),
+with the full text saved under `%TEMP%\e-output\` and the path in the result,
+and `read_file` pages with `offset`/`limit`. `edit_file` changes files by
+exact replacement so a fix is not a full rewrite. `process_poll` blocks until
+a job exits or its output settles, so waiting on a job costs one model call,
+not one every few seconds. When a chat nears the model's window it is
+compacted, visibly.
 
 ## Sandbox (MXC)
 
@@ -260,7 +272,7 @@ are not inherited over stdio. See
   its source; unticking it is one click and is remembered.
 - **Skills are instructions the model may act on.** They are prompt content, not
   sandboxed code, and deserve the same review as any prompt you would paste in.
-- **Risky tools are gated.** `powershell` and `write_file` require explicit approval
+- **Risky tools are gated.** `powershell`, `write_file` and `edit_file` require explicit approval
   unless YOLO mode is on, and a plugin guard can refuse a call before the prompt
   is even shown.
 - **MCP servers are separate processes** with their own stdio, their own `env`,

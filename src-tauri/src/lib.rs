@@ -1536,7 +1536,9 @@ async fn refresh_capabilities(handle: tauri::AppHandle) {
         // Looked up again under the lock: Settings may have been saved meanwhile.
         if let Some(live) = cfg.providers.iter_mut().find(|x| x.id == p.id) {
             if live.absorb_capabilities(listed) {
-                cfg.save();
+                // Best effort: the picker is updated in memory either way, and
+                // the next launch simply re-reads the listing.
+                let _ = cfg.save();
                 changed = true;
             }
         }

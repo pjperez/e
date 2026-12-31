@@ -11,10 +11,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn too_many(retry_after: Option<&str>) -> String {
-    let body = r#"{"error":{"message":"slow down"}}"#;
     let extra = retry_after.map(|v| format!("Retry-After: {v}\r\n")).unwrap_or_default();
+    throttled(&extra, r#"{"error":{"message":"slow down"}}"#)
+}
+
+fn throttled(headers: &str, body: &str) -> String {
     format!(
-        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -215,7 +218,10 @@ async fn a_throttled_request_backs_off_and_then_succeeds() {
 #[tokio::test]
 async fn retries_run_out_and_the_error_says_so() {
     // Retry-After: 0 keeps the test quick while exercising the header path.
-    let (base, hits) = spawn_provider(vec![too_many(Some("0"))]);
+    let mut responses = vec![too_many(Some("0")); 4];
+    responses.push(too_many(Some("30")));
+    responses.push(streamed("hi"));
+    let (base, hits) = spawn_provider(responses);
     let (log, on_retry) = recorder();
     let never = AtomicBool::new(false);
 
@@ -228,14 +234,28 @@ async fn retries_run_out_and_the_error_says_so() {
     assert_eq!(log.lock().expect("lock").len(), 4);
     assert!(err.contains("429"), "the status has to survive for the UI to explain it: {err}");
     assert!(err.contains("after 4 retries"), "the error should own up to the retries: {err}");
-    assert!(err.contains("slow down"), "keep a safe, actionable hint: {err}");
+    assert!(err.contains("slow down"), "the provider's own words are still the most useful part: {err}");
+
+    // The retry budget belongs to the request; its last cooldown does not.
+    let mut other = provider(&base);
+    other.session = "another-chat".into();
+    let (log, on_retry) = recorder();
+    let stop = AtomicBool::new(false);
+    let got = other.chat(&prompt(), &[], |_| {}, |_| {}, |n| {
+        on_retry(n);
+        stop.store(true, Ordering::SeqCst);
+    }, &stop).await.expect("Stop during a shared wait is not a failure");
+
+    assert!(got.text.is_empty());
+    assert_eq!(hits.load(Ordering::SeqCst), 5, "a new chat must not send during the cooldown");
+    let notices = log.lock().expect("lock");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, 0, "the new chat has not attempted a request");
 }
 
 #[tokio::test]
-async fn a_provider_asking_for_an_absurd_wait_is_not_waited_out() {
-    // An hour-long Retry-After isn't throttling, it's closed. Sitting on it
-    // would be indistinguishable from a hang.
-    let (base, hits) = spawn_provider(vec![too_many(Some("3600"))]);
+async fn long_cooldowns_fail_fast_without_blocking_other_models_or_keys() {
+    let (base, hits) = spawn_provider(vec![too_many(Some("3600")), streamed("hi")]);
     let (log, on_retry) = recorder();
     let never = AtomicBool::new(false);
 
@@ -249,6 +269,83 @@ async fn a_provider_asking_for_an_absurd_wait_is_not_waited_out() {
     assert!(log.lock().expect("lock").is_empty(), "a wait that never happens must not be announced");
     assert!(started.elapsed() < Duration::from_secs(5), "the caller was made to wait anyway");
     assert!(err.contains("429"), "{err}");
+    assert!(err.contains("retry after 3600s"), "{err}");
+
+    let mut other = provider(&base);
+    other.session = "another-chat".into();
+    let err = other.chat(&prompt(), &[], |_| {}, |_| {}, |_| {}, &never)
+        .await.expect_err("the same model and key are still cooling down");
+    assert!(err.contains("retry after"), "{err}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    for (model, key) in [("another-model", ""), ("test-model", "another-key")] {
+        let mut unaffected = provider(&base);
+        unaffected.model = model.into();
+        unaffected.api_key = key.into();
+        let got = unaffected.chat(&prompt(), &[], |_| {}, |_| {}, |_| {}, &never)
+            .await.expect("other models and credentials have their own cooldown");
+        assert_eq!(got.text, "hi");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn millisecond_reset_headers_set_the_minimum_wait() {
+    let (base, hits) = spawn_provider(vec![
+        throttled("Retry-After: 0\r\nx-ms-retry-after-ms: 150\r\nretry-after-ms: 200\r\n", "slow down"),
+        streamed("hi"),
+    ]);
+    let (log, on_retry) = recorder();
+    let never = AtomicBool::new(false);
+
+    let started = Instant::now();
+    let got = provider(&base).chat(&prompt(), &[], |_| {}, |_| {}, on_retry, &never)
+        .await.expect("the request succeeds after the cooldown");
+
+    assert_eq!(got.text, "hi");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    let notices = log.lock().expect("lock");
+    assert_eq!(notices.len(), 1);
+    assert!((200..=450).contains(&notices[0].2), "the longest hint wins, plus jitter");
+}
+
+#[tokio::test]
+async fn exhausted_quota_preserves_the_provider_reason_without_retrying() {
+    let (base, hits) = spawn_provider(vec![throttled(
+        "Retry-After: 0\r\nx-ratelimit-remaining-tokens: 0\r\nx-request-id: req-42\r\n",
+        r#"{"type":"error","error":{"type":"GoUsageLimitError","message":"Usage limit reached until reset"}}"#,
+    )]);
+    let (log, on_retry) = recorder();
+    let never = AtomicBool::new(false);
+
+    let err = provider(&base).chat(&prompt(), &[], |_| {}, |_| {}, on_retry, &never)
+        .await.expect_err("exhausted quota is not a transient throttle");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(log.lock().expect("lock").is_empty());
+    assert!(err.contains("429") && err.contains("(quota exhausted)"), "{err}");
+    assert!(err.contains("Usage limit reached until reset"), "{err}");
+    let (body, headers) = err.split_once("\n[provider headers] ").expect("the limit headers are recorded");
+    assert!(!body.contains("GoUsageLimitError"), "only the message is shown, never the raw body: {err}");
+    assert!(headers.contains("x-ratelimit-remaining-tokens=0") && headers.contains("x-request-id=req-42"), "{err}");
+}
+
+#[tokio::test]
+async fn zai_plan_limit_fails_fast_instead_of_retrying() {
+    let (base, hits) = spawn_provider(vec![throttled(
+        "",
+        r#"{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-12-31 03:32:11"}}"#,
+    )]);
+    let (log, on_retry) = recorder();
+    let never = AtomicBool::new(false);
+
+    let err = provider(&base).chat(&prompt(), &[], |_| {}, |_| {}, on_retry, &never)
+        .await.expect_err("a spent plan window does not clear by retrying");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(log.lock().expect("lock").is_empty());
+    assert!(err.contains("(quota exhausted)") && err.contains("will reset at 2026-12-31 03:32:11"), "{err}");
 }
 
 #[tokio::test]

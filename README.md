@@ -139,7 +139,7 @@ embedding.
 - The selected model receives prompts and authorized results. Service calls send their required parameters to the selected service. Provider and CI retention rules still apply.
 - Disabling an integration does not undo an accepted write. Check uncertain receipts in **Project access** before trying again.
 - **Discard unstaged changes** is not a per-run undo: after confirmation it restores **all** unstaged tracked edits in the chat folder, including manual edits. It does not affect staged changes, untracked files or Azure actions.
-- In the desktop app, built-in PowerShell and `write_file` calls ask for approval unless you choose a sandbox or auto-approval in **Run settings**.
+- In the desktop app, built-in PowerShell, `write_file` and `edit_file` calls ask for approval unless you choose a sandbox or auto-approval in **Run settings**.
 - Local tools run with your Windows user permissions — or, in sandbox mode,
   inside Microsoft Execution Containers: writes fenced to the workspace,
   secrets denied, network rules per project (`.e/policy.json`).
