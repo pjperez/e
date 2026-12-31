@@ -98,6 +98,23 @@ fn rel_of(root: &Path, full: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Restrict agent reads more tightly than the user-operated project browser.
+pub fn restricted_path(root: &Path, rel: &str) -> Result<String, String> {
+    let base = root.canonicalize().map_err(|_| "Project folder unavailable.")?;
+    let path = resolve(root, rel)?;
+    let relative = rel_of(&base, &path);
+    for s in relative.split('/') {
+        let name = s.to_ascii_lowercase();
+        if matches!(name.as_str(), ".e" | ".git" | ".ssh" | ".azure" | ".kube" | ".gnupg" | ".aws" |
+            ".npmrc" | ".git-credentials" | "_netrc" | "id_rsa" | "id_ed25519")
+            || name.starts_with(".env") || name.contains(':')
+            || [".pfx", ".key", ".pem", ".p12"].iter().any(|ext| name.ends_with(ext)) {
+            return Err("Sensitive project path withheld.".into());
+        }
+    }
+    Ok(relative)
+}
+
 fn mtime(md: &std::fs::Metadata) -> u64 {
     md.modified()
         .ok()

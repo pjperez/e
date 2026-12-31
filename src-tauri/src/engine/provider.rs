@@ -1,7 +1,13 @@
 use crate::engine::{Completion, Msg, Part, ToolCall};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::{json, Value};
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+mod responses;
 
 /// How many times a throttled or overloaded request is retried before the
 /// failure is surfaced. Retrying is only ever attempted *before* the first
@@ -17,9 +23,7 @@ const BACKOFF_STEPS: [Duration; 4] = [
     Duration::from_secs(30),
     Duration::from_secs(60),
 ];
-/// Longest we are willing to sit on a retry. A provider asking for more than
-/// this via `Retry-After` isn't throttling us for a moment, it's shut for the
-/// hour — waiting it out silently would look like a hang, so we surface it.
+/// Long waits are surfaced as errors, including the requested delay.
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// How long a connected-but-silent provider is given before we call it dead.
 /// `connect_timeout` only covers getting the socket up; once a provider has
@@ -32,6 +36,40 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often a pending network await is interrupted to look at the cancel
 /// flag. Short enough that Stop feels immediate, long enough to be free.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Chats (and their compactions) have separate clients and runtimes. Share
+/// cooldowns for the same endpoint, credential and model, without retaining
+/// a key in the map or blocking unrelated models.
+struct RateLimits {
+    scope: RandomState,
+    deadlines: Mutex<HashMap<u64, Instant>>,
+}
+
+static RATE_LIMITS: LazyLock<RateLimits> = LazyLock::new(|| RateLimits {
+    scope: RandomState::new(),
+    deadlines: Mutex::new(HashMap::new()),
+});
+
+impl RateLimits {
+    fn delay(&self, scope: u64) -> Duration {
+        self.deadlines.lock().expect("rate limit deadlines")
+            .get(&scope)
+            .map(|until| until.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    }
+
+    fn defer(&self, scope: u64, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(until) = now.checked_add(delay) else { return };
+        let mut deadlines = self.deadlines.lock().expect("rate limit deadlines");
+        deadlines.retain(|_, deadline| *deadline > now);
+        let deadline = deadlines.entry(scope).or_insert(until);
+        *deadline = (*deadline).max(until);
+    }
+}
 
 /// Outcome of awaiting a network future that must stay interruptible.
 enum Guarded<T> {
@@ -69,11 +107,44 @@ async fn guarded<F: std::future::Future>(fut: F, cancelled: &AtomicBool) -> Guar
     }
 }
 
+async fn next_chunk<S, B>(stream: &mut S, cancelled: &AtomicBool) -> Result<Option<B>, String>
+where
+    S: futures_util::Stream<Item = reqwest::Result<B>> + Unpin,
+{
+    use futures_util::StreamExt;
+
+    match guarded(stream.next(), cancelled).await {
+        Guarded::Ready(item) => item.transpose().map_err(|_| "provider stream interrupted".into()),
+        Guarded::Cancelled => Ok(None),
+        Guarded::Stalled => Err(format!(
+            "provider stopped responding after {}s",
+            STALL_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+fn empty_completion() -> Completion {
+    Completion {
+        text: String::new(),
+        tool_calls: vec![],
+        usage: (0, 0),
+        cost: None,
+        reasoning: String::new(),
+        response_items: vec![],
+    }
+}
+
+fn reported_cost(usage: &Value) -> Option<f64> {
+    usage["cost"]
+        .as_f64()
+        .or_else(|| Some(usage["input_cost"].as_f64()? + usage["output_cost"].as_f64()?))
+}
+
 /// A throttled attempt that is about to be slept off, reported so the UI can
 /// say what is happening and how long the wait is instead of freezing on
 /// "thinking…".
 pub struct RetryNotice {
-    /// Which attempt just failed, 1-based.
+    /// How many attempts have been made, zero if waiting to send the first.
     pub attempt: u32,
     /// Total attempts this request gets, including the first.
     pub max_attempts: u32,
@@ -86,15 +157,15 @@ pub struct RetryNotice {
     pub reason: String,
 }
 
-/// A generic OpenAI-compatible chat provider (streaming, with tool calling).
-/// Works with OpenAI and any gateway/local server exposing the
-/// `/chat/completions` contract (Ollama, LM Studio, vLLM, Together, ...).
+/// A streaming OpenAI-compatible provider, defaulting to Chat Completions.
 #[derive(Clone)]
 pub struct ChatProvider {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub temperature: f64,
+    /// Explicitly selected for a supporting route. Never switch protocols on error.
+    pub responses: bool,
     /// Reasoning level to ask for. `None` leaves the field out of the request
     /// entirely, so providers that don't take one are never sent it.
     pub reasoning_effort: Option<String>,
@@ -102,7 +173,7 @@ pub struct ChatProvider {
     /// gateway can group a chat's requests together. A stable-per-process
     /// default covers callers that have no chat of their own.
     pub session: String,
-    pub client: reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl ChatProvider {
@@ -134,15 +205,22 @@ impl ChatProvider {
         reasoning_effort: Option<String>,
         session: String,
     ) -> Self {
+        let local = reqwest::Url::parse(&base_url).is_ok_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")));
+        let client = reqwest::Client::builder();
+        let client = if local { client.no_proxy() } else { client };
         ChatProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             model,
             temperature,
+            responses: false,
             reasoning_effort: reasoning_effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()),
             session,
-            client: reqwest::Client::builder()
+            client: client
                 .connect_timeout(std::time::Duration::from_secs(30))
+                // A 307/308 can forward the whole conversation, even from a
+                // loopback endpoint. Only the configured route may receive it.
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent(crate::engine::identity::agent())
                 // Half-open pooled connections outlive the provider's NAT entry
                 // and resurface as "error sending request" on the next turn of
@@ -156,7 +234,8 @@ impl ChatProvider {
     }
 
     fn url(&self) -> String {
-        format!("{}/chat/completions", self.base_url)
+        let endpoint = if self.responses { "responses" } else { "chat/completions" };
+        format!("{}/{endpoint}", self.base_url)
     }
 
     fn to_openai(&self, msgs: &[Msg], tools: &[Value]) -> Value {
@@ -202,7 +281,7 @@ impl ChatProvider {
                         match p {
                             Part::Text(t) => text.push_str(t),
                             Part::ImageData(_) => {}
-                            Part::Reasoning(_) => {}
+                            Part::Reasoning(_) | Part::ResponseItem(_) => {}
                             Part::ToolCall(tc) => {
                                 tcs.push(json!({
                                     "id": tc.id,
@@ -281,10 +360,8 @@ impl ChatProvider {
         G: Fn(&str) + Send + Sync,
         H: Fn(&RetryNotice) + Send + Sync,
     {
-        use futures_util::StreamExt;
-
         if cancelled.load(Ordering::SeqCst) {
-            return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() });
+            return Ok(empty_completion());
         }
 
         // A fresh install has no provider. Say so plainly — the alternative is
@@ -294,14 +371,37 @@ impl ChatProvider {
             return Err("no provider configured".to_string());
         }
 
-        let body = self.to_openai(msgs, tools);
+        let body = if self.responses {
+            responses::request(self, msgs, tools)?
+        } else {
+            self.to_openai(msgs, tools)
+        };
         let max_attempts = MAX_RETRIES + 1;
         let mut attempt: u32 = 0;
+        let scope = RATE_LIMITS.scope.hash_one((&self.base_url, &self.api_key, &self.model));
 
         // Retries live here, before a single byte of the response body has been
         // read: once tokens start flowing they have already been shown, and
         // replaying the request would duplicate them.
         let resp = loop {
+            loop {
+                let delay = RATE_LIMITS.delay(scope);
+                if delay.is_zero() {
+                    break;
+                }
+                if delay > BACKOFF_CAP {
+                    return Err(format!(
+                        "provider returned 429 Too Many Requests{}: provider cooldown from an earlier request",
+                        retry_after_detail(delay),
+                    ));
+                }
+                // Other chats may be waiting on this same deadline.
+                let delay = delay + Duration::from_millis(jitter_ms(250));
+                on_retry(&RetryNotice { attempt, max_attempts, delay, status: 429, reason: "rate limited".into() });
+                if !sleep_cancellable(delay, cancelled).await {
+                    return Ok(empty_completion());
+                }
+            }
             attempt += 1;
             let mut req = self.client.post(self.url()).header("Accept", "text/event-stream");
             // Identify the conversation on every attempt — retries included —
@@ -314,9 +414,7 @@ impl ChatProvider {
 
             let resp = match guarded(req.json(&body).send(), cancelled).await {
                 Guarded::Ready(r) => r,
-                Guarded::Cancelled => {
-                    return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() })
-                }
+                Guarded::Cancelled => return Ok(empty_completion()),
                 Guarded::Stalled => {
                     return Err(format!(
                         "provider did not respond within {}s",
@@ -332,9 +430,10 @@ impl ChatProvider {
             // blip must not kill a turn that has been running for minutes.
             let resp = match resp {
                 Ok(r) => r,
-                Err(e) => {
+                Err(e) if e.is_builder() => return Err("invalid provider request".into()),
+                Err(_) => {
                     if attempt >= max_attempts {
-                        return Err(format!("request failed after {attempt} attempts: {e}"));
+                        return Err(format!("provider connection failed after {attempt} attempts"));
                     }
                     let delay = backoff_delay(attempt);
                     on_retry(&RetryNotice {
@@ -345,7 +444,7 @@ impl ChatProvider {
                         reason: "connection error".into(),
                     });
                     if !sleep_cancellable(delay, cancelled).await {
-                        return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() });
+                        return Ok(empty_completion());
                     }
                     continue;
                 }
@@ -355,31 +454,64 @@ impl ChatProvider {
                 break resp;
             }
 
-            let asked = retry_after(resp.headers());
-            let text = resp.text().await.unwrap_or_default();
+            // Errors become transcript entries. Never echo a body, Location
+            // header, or reqwest error (which can include the private URL);
+            // the body is read only to classify the failure.
             let code = status.as_u16();
-            let fail = || {
+            let throttled = code == 429;
+            let headers = diagnostic_headers(resp.headers());
+            let asked = if throttled {
+                rate_limit_delay(resp.headers())
+            } else {
+                retry_after(resp.headers())
+            };
+            let text = match guarded(resp.text(), cancelled).await {
+                Guarded::Ready(Ok(text)) => text,
+                Guarded::Ready(Err(e)) => format!("could not read provider error: {e}"),
+                Guarded::Cancelled => return Ok(empty_completion()),
+                Guarded::Stalled => "timed out reading provider error".into(),
+            };
+            let fail = |detail: &str, said: Option<String>| {
                 let retried = attempt - 1;
                 let note = if retried > 0 {
                     format!(" after {retried} {}", if retried == 1 { "retry" } else { "retries" })
                 } else {
                     String::new()
                 };
-                Err(format!("provider returned {status}{note}: {}", truncate(&text, 400)))
+                let hint = match code {
+                    300..=399 => ": redirects are disabled; configure the final endpoint",
+                    401 | 403 => ": check provider credentials and access",
+                    429 => ": rate limited; slow down and retry later",
+                    _ => "",
+                };
+                match said {
+                    Some(m) => Err(format!("provider returned {status}{note}{detail}: {m}{headers}")),
+                    None => Err(format!("provider returned {status}{note}{detail}{hint}{headers}")),
+                }
             };
 
-            // 429 is the throttle; 5xx is the same class of transient failure
-            // (overloaded/gateway) and clears on its own just as often. Every
-            // other 4xx is our fault and repeating it verbatim can't help.
-            if !(code == 429 || status.is_server_error()) || attempt >= max_attempts {
-                return fail();
+            if throttled && quota_exhausted(&text) {
+                return fail(" (quota exhausted)", provider_message(&text));
             }
-            let delay = match asked {
-                // Honour the provider's own number when it's a wait worth
-                // sitting through, and give up rather than pretend otherwise.
-                Some(d) if d > BACKOFF_CAP => return fail(),
-                Some(d) => d,
-                None => backoff_delay(attempt),
+            if !(throttled || status.is_server_error()) {
+                return fail("", None);
+            }
+            let delay = asked.unwrap_or_else(|| backoff_delay(attempt));
+            if throttled {
+                // Keep the cooldown even when this call gives up. A provider's
+                // explicit reset can be longer than we'll keep a chat waiting.
+                RATE_LIMITS.defer(scope, asked.unwrap_or(delay.min(BACKOFF_CAP)));
+            }
+            if let Some(wait) = asked.filter(|d| *d > BACKOFF_CAP) {
+                return fail(&retry_after_detail(wait), None);
+            }
+            if attempt >= max_attempts {
+                return fail("", None);
+            }
+            let delay = if throttled && asked.is_some() && !delay.is_zero() {
+                delay + Duration::from_millis(jitter_ms(250))
+            } else {
+                delay
             };
 
             on_retry(&RetryNotice {
@@ -387,15 +519,19 @@ impl ChatProvider {
                 max_attempts,
                 delay,
                 status: code,
-                reason: if code == 429 { "rate limited".into() } else { "provider unavailable".into() },
+                reason: if throttled { "rate limited".into() } else { "provider unavailable".into() },
             });
 
             if !sleep_cancellable(delay, cancelled).await {
-                return Ok(Completion { text: String::new(), tool_calls: Vec::new(), usage: (0, 0), cost: None, reasoning: String::new() });
+                return Ok(empty_completion());
             }
         };
 
         let mut stream = resp.bytes_stream();
+        if self.responses {
+            return responses::read(&mut stream, &body, on_delta, on_reasoning, cancelled).await;
+        }
+
         let mut buf: Vec<u8> = Vec::new();
         let mut text_out = String::new();
         let mut reasoning_out = String::new();
@@ -405,34 +541,36 @@ impl ChatProvider {
         let mut tc_tmp: std::collections::HashMap<usize, (Option<String>, Option<String>, String)> =
             std::collections::HashMap::new();
 
-        while let Some(chunk) = match guarded(stream.next(), cancelled).await {
-            Guarded::Ready(item) => item,
-            // Stop pressed mid-response: keep whatever has already been shown.
-            Guarded::Cancelled => None,
-            // The provider is holding the connection open but has stopped
-            // sending. Surfacing this beats streaming half an answer forever.
-            Guarded::Stalled => {
-                return Err(format!(
-                    "provider stopped responding after {}s",
-                    STALL_TIMEOUT.as_secs()
-                ))
-            }
-        } {
-            let chunk = chunk.map_err(|e| format!("stream error: {e}"))?;
+        let mut complete = false;
+        'events: while let Some(chunk) = next_chunk(&mut stream, cancelled).await? {
             buf.extend_from_slice(&chunk);
+            if buf.len() > 8 * 1024 * 1024 { return Err("Provider event is too large.".into()); }
             loop {
-                let end = buf.windows(2).position(|w| w == b"\n\n");
+                let end = buf.iter().position(|b| *b == b'\n');
                 let Some(pos) = end else { break };
-                let line: Vec<u8> = buf.drain(..pos + 2).collect();
+                let line: Vec<u8> = buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line).to_string();
                 for l in line.lines() {
                     let l = l.trim();
                     if !l.starts_with("data:") { continue; }
                     let data = l[5..].trim();
-                    if data == "[DONE]" { continue; }
-                    let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                    if data == "[DONE]" { complete = true; break 'events; }
+                    let v: Value = serde_json::from_str(data).map_err(|_| "Invalid provider event.")?;
+                    if !v["error"].is_null() { return Err("Provider reported an error in the stream.".into()); }
+                    // Some providers report usage on a final event with no choices.
+                    if let Some(u) = v.get("usage") {
+                        usage_in = u["prompt_tokens"].as_u64().unwrap_or(usage_in);
+                        usage_out = u["completion_tokens"].as_u64().unwrap_or(usage_out);
+                        cost = cost.or_else(|| reported_cost(u));
+                    }
                     let Some(choices) = v.get("choices").and_then(|c| c.as_array()) else { continue };
                     let Some(choice) = choices.first() else { continue };
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        if matches!(reason, "length" | "content_filter" | "error") {
+                            return Err("Provider ended the turn before completion.".into());
+                        }
+                        complete = true;
+                    }
                     let Some(delta) = choice.get("delta") else { continue };
                     if let Some(r) = delta
                         .get("reasoning")
@@ -445,21 +583,6 @@ impl ChatProvider {
                     if let Some(t) = delta.get("content").and_then(|c| c.as_str()) {
                         text_out.push_str(t);
                         on_delta(t);
-                    }
-                    if let Some(u) = v.get("usage") {
-                        usage_in = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(usage_in);
-                        usage_out = u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(usage_out);
-                        // Learn cost from the provider when it reports pricing.
-                        if cost.is_none() {
-                            if let Some(c) = u.get("cost").and_then(|x| x.as_f64()) {
-                                cost = Some(c);
-                            } else if let (Some(a), Some(b)) = (
-                                u.get("input_cost").and_then(|x| x.as_f64()),
-                                u.get("output_cost").and_then(|x| x.as_f64()),
-                            ) {
-                                cost = Some(a + b);
-                            }
-                        }
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                         for tc in tcs {
@@ -476,33 +599,114 @@ impl ChatProvider {
             }
         }
 
+        if !cancelled.load(Ordering::SeqCst) && !complete {
+            return Err("Provider stream ended without a completion signal.".into());
+        }
+        if cancelled.load(Ordering::SeqCst) { tc_tmp.clear(); }
         let mut tool_calls = Vec::new();
         let mut indices: Vec<usize> = tc_tmp.keys().cloned().collect();
         indices.sort_unstable();
         for i in indices {
             if let Some((id, name, args)) = tc_tmp.remove(&i) {
-                let id = id.unwrap_or_else(|| format!("call_{}", i));
-                let name = name.unwrap_or_default();
-                let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+                let id = id.unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
+                let name = name.filter(|name| !name.is_empty()).ok_or("Missing tool name.")?;
+                let parsed: Value = serde_json::from_str(&args).map_err(|_| "Invalid tool arguments.")?;
+                if !parsed.is_object() { return Err("Tool arguments must be an object.".into()); }
                 tool_calls.push(ToolCall { id, name, arguments: parsed });
             }
         }
-        Ok(Completion { text: text_out, tool_calls, usage: (usage_in, usage_out), cost, reasoning: reasoning_out })
+        Ok(Completion {
+            text: text_out,
+            tool_calls,
+            usage: (usage_in, usage_out),
+            cost,
+            reasoning: reasoning_out,
+            response_items: vec![],
+        })
     }
 }
 
-/// How long the provider asked us to wait, when it said so.
-///
-/// Only the delta-seconds form of `Retry-After` is honoured; the HTTP-date form
-/// needs a date parser and is vanishingly rare on these APIs, so it falls
-/// through to plain backoff rather than pulling in a dependency.
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs: f64 = raw.parse().ok()?;
-    if !secs.is_finite() || secs < 0.0 {
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    numeric_delay(raw, 1000.0).or_else(|| {
+        let until = httpdate::parse_http_date(raw).ok()?;
+        Some(until.duration_since(SystemTime::now()).unwrap_or_default())
+    })
+}
+
+fn numeric_delay(raw: &str, millis_per_unit: f64) -> Option<Duration> {
+    let value: f64 = raw.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
         return None;
     }
-    Some(Duration::from_millis((secs * 1000.0) as u64))
+    Some(Duration::from_millis((value * millis_per_unit).ceil() as u64))
+}
+
+fn retry_after_detail(delay: Duration) -> String {
+    format!(" (retry after {}s)", delay.as_secs_f64().ceil())
+}
+
+/// Starts the line of provider headers appended to a failed request's error.
+pub const HEADERS_NOTE: &str = "\n[provider headers] ";
+
+/// The headers that say which limit a provider applied, and the request id
+/// its support needs, so a failure records more than its status line.
+fn diagnostic_headers(headers: &HeaderMap) -> String {
+    let mut found: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            ["ratelimit", "rate-limit", "retry-after", "quota"].iter().any(|k| n.contains(k))
+                || n.ends_with("request-id")
+                || n.ends_with("trace-id")
+        })
+        .filter_map(|(name, value)| Some(format!("{name}={}", truncate(value.to_str().ok()?.trim(), 120))))
+        .take(16)
+        .collect();
+    if found.is_empty() {
+        return String::new();
+    }
+    found.sort();
+    format!("{HEADERS_NOTE}{}", found.join("; "))
+}
+
+fn rate_limit_delay(headers: &HeaderMap) -> Option<Duration> {
+    ["retry-after-ms", "x-ms-retry-after-ms"].iter().filter_map(|name| {
+        numeric_delay(headers.get(*name)?.to_str().ok()?.trim(), 1.0)
+    }).chain(retry_after(headers)).max()
+}
+
+/// The provider's own error message, for a failure the user must act on
+/// (an exhausted plan says when it resets). Only the message field, never the
+/// raw body, and nothing that looks like a URL.
+fn provider_message(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let m = v["error"]["message"].as_str().or_else(|| v["message"].as_str())?.trim();
+    if m.is_empty() || m.contains("://") {
+        return None;
+    }
+    Some(truncate(m, 300))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max).collect();
+    t.push('…');
+    t
+}
+
+fn quota_exhausted(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    [&v, &v["error"]].iter().any(|error| {
+        ["type", "code"].iter().any(|field| matches!(error[*field].as_str(),
+            // Z.ai: 1308 = 5-hour/weekly plan limit, 1310 = plan quota spent,
+            // 1113 = no balance. None of these clear by retrying.
+            Some("GoUsageLimitError" | "insufficient_quota" | "billing_hard_limit_reached" | "usage_limit_reached"
+                | "1308" | "1310" | "1113")
+        ))
+    })
 }
 
 /// The wait before `attempt`'s successor, taken from [`BACKOFF_STEPS`] with a
@@ -546,18 +750,6 @@ async fn sleep_cancellable(d: Duration, cancelled: &AtomicBool) -> bool {
         }
         tokio::time::sleep(left.min(Duration::from_millis(100))).await;
     }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_string();
-    }
-    // Never slice mid-codepoint: walk back to the nearest char boundary.
-    let mut end = n;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
 }
 
 // ---------- what a provider says about its own models ----------
@@ -938,11 +1130,17 @@ mod tests {
 
     #[test]
     fn an_unparseable_retry_after_falls_back_to_backoff() {
-        // The HTTP-date form and any junk must yield None rather than a wait of
-        // zero, which would hammer the provider that just throttled us.
-        assert_eq!(retry_after(&header_map("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(retry_after(&header_map("at some point")), None);
         assert_eq!(retry_after(&header_map("-3")), None);
         assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn retry_after_accepts_http_dates_without_retrying_early() {
+        let reset = SystemTime::now() + Duration::from_secs(30);
+        let after = httpdate::fmt_http_date(reset);
+        let got = retry_after(&header_map(&after)).expect("date is a valid Retry-After");
+        assert!(got > Duration::from_secs(28) && got <= Duration::from_secs(30), "{got:?}");
     }
 
     #[test]

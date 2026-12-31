@@ -106,7 +106,7 @@ export function runCodemode(run: CodemodeRun): void {
 /// reason; a rejected invoke means the run is dead engine-side. Both reject
 /// the script's promise — with the reason, not a generic transport error.
 function callTool(r: Run, callId: string, name: string, args: Record<string, unknown>): void {
-  api.codemodeToolCall(r.sid, r.session, name, args).then(
+  api.codemodeToolCall(r.sid, r.session, callId, name, args).then(
     (res) => reply(r, callId, res.ok, res.output),
     (e) => reply(r, callId, false, String(e)),
   );
@@ -284,5 +284,9 @@ function frameDoc(token: string): string {
 /// would block a whole run budget on an event nobody answers.
 export async function bootCodemode(): Promise<void> {
   if (!api.isTauri) return;
+  await api.onCodemodeClose(sid => {
+    const run = runs.get(sid);
+    if (run) finish(run, false, "Script stopped.");
+  });
   await api.setCodemodeActive(true);
 }

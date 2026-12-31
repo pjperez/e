@@ -13,7 +13,7 @@ function esc(s: string): string {
 
 // Inline tokens: `code`, **bold**, *italic*, ~~strike~~, [text](url)
 function inline(s: string): string {
-  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|(~~[^~]+~~)|(\[([^\]]+)\]\(([^)\s]+)\))/g;
+  const re = /`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|~~[^~]+~~|\[(?<label>[^\]]+)\]\((?<href>[^)\s]+)\)/g;
   let out = "";
   let last = 0;
   let m: RegExpExecArray | null;
@@ -24,7 +24,13 @@ function inline(s: string): string {
     else if (tok.startsWith("**")) out += `<strong>${inline(tok.slice(2, -2))}</strong>`;
     else if (tok.startsWith("~~")) out += `<del>${inline(tok.slice(2, -2))}</del>`;
     else if (tok.startsWith("*")) out += `<em>${inline(tok.slice(1, -1))}</em>`;
-    else out += `<a href="${esc(m[6])}" target="_blank" rel="noopener">${inline(m[5])}</a>`;
+    else if (m.groups?.label) {
+      const { label, href } = m.groups;
+      const text = inline(label);
+      out += /^https?:\/\//i.test(href)
+        ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`
+        : text;
+    }
     last = m.index + tok.length;
   }
   return out + esc(s.slice(last));

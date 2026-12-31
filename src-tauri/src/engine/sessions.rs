@@ -1,7 +1,11 @@
 use crate::engine::agent::ProjectContext;
+use crate::engine::persistence::{backup_path, exclusive_lock, read_optional, save_validated};
+use crate::engine::route::Route;
 use crate::engine::Msg;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// The always-present project that holds one-off work belonging to no
 /// repository. It is a real folder (see `scratch_workspace`) rather than "no
@@ -39,6 +43,10 @@ pub struct SessionMeta {
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
+    pub route: Option<Route>,
+    #[serde(default)]
+    pub last_run: Option<String>,
+    #[serde(default)]
     pub state: String,
     /// True only for worktrees created and owned by e. User-selected folders are
     /// never deleted when a task is removed.
@@ -56,16 +64,60 @@ pub struct SessionMeta {
     pub worktree_pending: bool,
 }
 
+impl SessionMeta {
+    pub fn check_delete_target(&self, confirmed_worktree: Option<&str>) -> Result<(), String> {
+        // The background checkout can finish while the confirmation is open.
+        let worktree = self.managed_worktree.then_some(self.workspace.as_str());
+        if worktree != confirmed_worktree {
+            return Err("This chat’s working folder changed. Review the new folder before deleting it.".into());
+        }
+        Ok(())
+    }
+}
+
+/// `sessions` is required even on a legacy index. Defaulting a malformed or
+/// missing list to empty would make every managed worktree look abandoned.
+#[derive(Default, Deserialize, Serialize)]
+struct Index {
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    current_project: String,
+    sessions: Vec<SessionMeta>,
+    #[serde(default)]
+    projects: Vec<ProjectMeta>,
+}
+
 /// File-backed store: ~/.e/sessions/<id>.json (history) + index.json.
 /// Projects are the top-level unit; each owns a workspace, sessions live under
 /// the current project.
 pub struct SessionStore {
     dir: PathBuf,
-    index_file: PathBuf,
+    scratch: String,
+    // A second desktop must not settle this desktop's busy sessions, sweep its
+    // worktrees, or start writing from a stale in-memory copy of the index.
+    _writer: fs::File,
+    index_revision: Option<Vec<u8>>,
     pub sessions: Vec<SessionMeta>,
     pub projects: Vec<ProjectMeta>,
     pub current: String,
     pub current_project: String,
+}
+
+/// The previous serialized record is the revision. A running chat can
+/// checkpoint without locking every other chat or cloning the transcript.
+pub(crate) struct HistoryWriter {
+    file: PathBuf,
+    previous: Vec<u8>,
+}
+
+impl HistoryWriter {
+    pub(crate) fn checkpoint(&mut self, messages: &[Msg]) -> Result<(), String> {
+        let next = encode_history(messages)?;
+        save_validated(&self.file, Some(&self.previous), &next)?;
+        self.previous = next;
+        Ok(())
+    }
 }
 
 fn now_ms() -> u64 {
@@ -104,9 +156,9 @@ fn absolute_workspace(ws: &str) -> String {
 /// is deliberately not a codebase. Chats with no project of their own run here,
 /// so they get a valid cwd without borrowing some unrelated project's folder.
 pub fn scratch_workspace() -> String {
-    let dir = dirs::home_dir().unwrap_or_default().join(".e").join("tasks");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.to_string_lossy().to_string()
+    dirs::home_dir()
+        .map(|home| home.join(".e").join("tasks").to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Where "New project" offers to create a fresh folder when the user has no
@@ -163,32 +215,135 @@ pub fn create_project_folder(parent: &str, name: &str) -> Result<String, String>
 }
 
 pub fn is_scratch(ws: &str) -> bool {
-    let s = scratch_workspace();
-    !ws.trim().is_empty() && std::path::Path::new(ws.trim()) == std::path::Path::new(&s)
+    !ws.trim().is_empty() && Path::new(ws.trim()) == Path::new(&scratch_workspace())
+}
+
+fn decode<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        // A serde error can contain data from a message, so report its position
+        // rather than echoing the offending value in diagnostics.
+        format!(
+            "Invalid data in {} at line {}, column {}. The file was left intact; check {} for a previous version.",
+            path.display(),
+            e.line(),
+            e.column(),
+            backup_path(path).display()
+        )
+    })
+}
+
+fn encode_history(msgs: &[Msg]) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(msgs).map_err(|e| format!("Cannot serialize chat history: {e}"))
+}
+
+fn validate_index(index: &Index) -> Result<(), String> {
+    let mut projects = HashSet::new();
+    for p in &index.projects {
+        if p.id.trim().is_empty() || !projects.insert(&p.id) {
+            return Err("Invalid or duplicate project id in session index".into());
+        }
+    }
+    if !index.current_project.is_empty() && !projects.contains(&index.current_project) {
+        return Err("The active project is missing from the session index".into());
+    }
+    let mut ids = HashSet::new();
+    for s in &index.sessions {
+        // Session ids are also Windows filenames. They must neither alias
+        // another record (including the index) nor select a different folder.
+        let id = s.id.to_ascii_lowercase();
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || matches!(id.as_str(), "index" | "con" | "prn" | "aux" | "nul")
+            || matches!(
+                id.as_bytes(),
+                [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
+            )
+            || !ids.insert(id)
+        {
+            return Err("Invalid or duplicate chat id in session index".into());
+        }
+        if !s.project.trim().is_empty() && !projects.contains(&s.project) {
+            return Err("Missing project for a chat in the session index".into());
+        }
+    }
+    if !index.current.is_empty() && !index.sessions.iter().any(|s| s.id == index.current) {
+        return Err("The active chat is missing from the session index".into());
+    }
+    Ok(())
+}
+
+/// Missing metadata is only safe to initialize for an empty installation.
+/// Never turn a lost index with surviving histories or worktrees into a new
+/// index that would authorize a destructive sweep.
+fn check_first_run(dir: &Path, worktrees: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("Cannot inspect {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Cannot inspect {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".json") || name.ends_with(".json.bak") {
+            return Err(format!(
+                "Session index is missing, but {} exists. Recover the index before opening chats.",
+                entry.path().display()
+            ));
+        }
+    }
+    match fs::read_dir(worktrees) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err("Session index is missing, but managed worktrees remain. Recover the index first.".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect {}: {e}", worktrees.display())),
+    }
+    Ok(())
 }
 
 impl SessionStore {
-    pub fn new() -> Self {
-        let dir = dirs::home_dir().unwrap_or_default().join(".e/sessions");
-        let _ = std::fs::create_dir_all(&dir);
+    pub fn try_new() -> Result<Self, String> {
+        let home = dirs::home_dir().ok_or("Cannot locate the home directory for local sessions")?;
+        Self::open(&home.join(".e"))
+    }
+
+    fn open(root: &Path) -> Result<Self, String> {
+        let dir = root.join("sessions");
+        fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        let writer = exclusive_lock(&dir.join(".writer.lock"))?;
         let index_file = dir.join("index.json");
-        let mut st = SessionStore {
-            dir,
-            index_file,
-            sessions: Vec::new(),
-            projects: Vec::new(),
-            current: String::new(),
-            current_project: String::new(),
+        let index_revision = read_optional(&index_file)?;
+        let index: Index = match &index_revision {
+            Some(bytes) => decode(&index_file, bytes)?,
+            None => {
+                check_first_run(&dir, &root.join("worktrees"))?;
+                Index::default()
+            }
         };
-        st.load();
-        if st.projects.is_empty() {
-            st.project_create(DEFAULT_PROJECT, "");
-        }
-        st.migrate();
+        validate_index(&index)?;
+        let scratch = root.join("tasks");
+        fs::create_dir_all(&scratch).map_err(|e| format!("Cannot create {}: {e}", scratch.display()))?;
+        let mut st = Self {
+            dir,
+            scratch: scratch.to_string_lossy().into_owned(),
+            _writer: writer,
+            index_revision,
+            sessions: index.sessions,
+            projects: index.projects,
+            current: index.current,
+            current_project: index.current_project,
+        };
+        let changed = st.migrate();
         if st.sessions.is_empty() {
-            st.create("Chat 1", "", "", "", false);
+            st.create("Chat 1", "", "", "", false)?;
+        } else if changed {
+            st.update_index(|_| ())?;
         }
-        st
+        Ok(st)
+    }
+
+    fn is_scratch(&self, ws: &str) -> bool {
+        Path::new(ws.trim()) == Path::new(&self.scratch)
     }
 
     /// Bring an index written by an older build up to the current invariants.
@@ -197,10 +352,13 @@ impl SessionStore {
     /// must know which folder it runs in. Anything left blank used to be filled
     /// in at run time from the *global* setting, which silently pointed chats at
     /// an unrelated project.
-    fn migrate(&mut self) {
-        let scratch = scratch_workspace();
-        let default_id = self.projects.first().map(|p| p.id.clone()).unwrap_or_default();
+    fn migrate(&mut self) -> bool {
         let mut changed = false;
+        if self.projects.is_empty() {
+            self.projects.push(self.new_project(DEFAULT_PROJECT, ""));
+            changed = true;
+        }
+        let default_id = self.projects[0].id.clone();
 
         for p in self.projects.iter_mut() {
             let folderless = p.workspace.trim().is_empty();
@@ -208,7 +366,7 @@ impl SessionStore {
                 // The auto-created bucket: give it the scratch folder and the
                 // name it goes by now, so it reads as "not a project" instead of
                 // inheriting whatever the global workspace happened to be.
-                p.workspace = scratch.clone();
+                p.workspace = self.scratch.clone();
                 if p.id == default_id || LEGACY_DEFAULT_NAMES.contains(&p.name.trim()) {
                     p.name = DEFAULT_PROJECT.to_string();
                 }
@@ -228,6 +386,12 @@ impl SessionStore {
         }
 
         for s in self.sessions.iter_mut() {
+            // We own the store exclusively and the new run table is empty.
+            // Persist this recovery so a crash never triggers a replay.
+            if s.state == "busy" {
+                s.state = "error".to_string();
+                changed = true;
+            }
             // Chats created before projects existed have no project, so they
             // would never show in the sidebar; adopt them into the default one.
             if s.project.trim().is_empty() && !default_id.is_empty() {
@@ -246,85 +410,110 @@ impl SessionStore {
             }
         }
 
-        if changed {
-            self.save_index();
+        if self.current_project.is_empty() {
+            self.current_project = self
+                .sessions
+                .iter()
+                .find(|s| s.id == self.current)
+                .map(|s| s.project.clone())
+                .unwrap_or(default_id);
+            changed = true;
         }
+        if self.current.is_empty() {
+            self.current = self
+                .sessions
+                .iter()
+                .find(|s| s.project == self.current_project)
+                .or_else(|| self.sessions.first())
+                .map(|s| s.id.clone())
+                .unwrap_or_default();
+            changed = true;
+        }
+        changed
     }
 
-    fn load(&mut self) {
-        if let Ok(text) = std::fs::read_to_string(&self.index_file) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                self.current = v.get("current").and_then(|c| c.as_str()).unwrap_or("").to_string();
-                self.current_project = v
-                    .get("current_project")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                self.sessions = v
-                    .get("sessions")
-                    .and_then(|a| a.as_array())
-                    .map(|a| a.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).collect())
-                    .unwrap_or_default();
-                // Nothing can be running at load: the run table is built fresh
-                // every boot. A persisted "busy" means a previous app session
-                // was killed mid-run and never got to write back an end state,
-                // so it is stale by definition. Left alone it renders as a chat
-                // that is forever working, with a Stop button that cannot do
-                // anything — there is no run to cancel and no in-memory flag to
-                // clear. Settle it here, at the source, rather than leaving
-                // every reader to second-guess the field.
-                for s in &mut self.sessions {
-                    if s.state == "busy" {
-                        s.state = "error".to_string();
-                    }
-                }
-                self.projects = v
-                    .get("projects")
-                    .and_then(|a| a.as_array())
-                    .map(|a| a.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).collect())
-                    .unwrap_or_default();
-            }
-        }
+    /// Stage edits separately. A failed save must not change what readers see
+    /// or leak a previous failed mutation into the next successful save.
+    fn update_index(&mut self, edit: impl FnOnce(&mut Index)) -> Result<(), String> {
+        let mut next = Index {
+            current: self.current.clone(),
+            current_project: self.current_project.clone(),
+            sessions: self.sessions.clone(),
+            projects: self.projects.clone(),
+        };
+        edit(&mut next);
+        validate_index(&next)?;
+        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| format!("Cannot serialize session index: {e}"))?;
+        save_validated(&self.dir.join("index.json"), self.index_revision.as_deref(), &bytes)?;
+        self.index_revision = Some(bytes);
+        self.current = next.current;
+        self.current_project = next.current_project;
+        self.sessions = next.sessions;
+        self.projects = next.projects;
+        Ok(())
     }
 
-    fn save_index(&self) {
-        let idx = serde_json::json!({
-            "current": self.current,
-            "current_project": self.current_project,
-            "sessions": self.sessions,
-            "projects": self.projects,
-        });
-        let _ = std::fs::write(&self.index_file, serde_json::to_string_pretty(&idx).unwrap_or_default());
+    fn update_session(&mut self, id: &str, edit: impl FnOnce(&mut SessionMeta)) -> Result<(), String> {
+        let i = self
+            .sessions
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or("session not found")?;
+        self.update_index(|next| edit(&mut next.sessions[i]))
     }
 
     fn file(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }
 
+    fn read_history(&self, id: &str) -> Result<(Vec<Msg>, Vec<u8>), String> {
+        if !self.sessions.iter().any(|s| s.id == id) {
+            return Err("session not found".into());
+        }
+        let path = self.file(id);
+        let bytes = read_optional(&path)?.ok_or_else(|| {
+            format!(
+                "Missing chat history {}. Check {} for a previous version.",
+                path.display(),
+                backup_path(&path).display()
+            )
+        })?;
+        Ok((decode(&path, &bytes)?, bytes))
+    }
+
     /// Read a chat's history, repairing it if a previous run left it in a state
     /// providers reject (see `repair_tool_calls`). The repair is written back
     /// so the chat is fixed once rather than re-patched on every read.
-    pub fn get_history(&self, id: &str) -> Vec<Msg> {
-        if id.is_empty() {
-            return Vec::new();
-        }
-        let mut msgs: Vec<Msg> = std::fs::read_to_string(self.file(id))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        if crate::engine::repair_tool_calls(&mut msgs) > 0 {
-            self.set_history(id, msgs.clone());
-        }
-        msgs
+    pub fn get_history(&self, id: &str) -> Result<Vec<Msg>, String> {
+        self.history_writer(id).map(|(history, _)| history)
     }
 
-    pub fn set_history(&self, id: &str, msgs: Vec<Msg>) {
-        if id.is_empty() {
-            return;
+    pub(crate) fn history_writer(&self, id: &str) -> Result<(Vec<Msg>, HistoryWriter), String> {
+        let (mut msgs, previous) = self.read_history(id)?;
+        let mut writer = HistoryWriter { file:self.file(id), previous };
+        // A live run checkpoints calls before their results. A sidebar/search
+        // read must not insert placeholders or invalidate the run's revision.
+        let busy = self.sessions.iter().any(|s| s.id == id && s.state == "busy");
+        if !busy && crate::engine::repair_tool_calls(&mut msgs) > 0 {
+            writer.checkpoint(&msgs)?;
         }
-        if let Ok(t) = serde_json::to_string(&msgs) {
-            let _ = std::fs::write(self.file(id), t);
+        Ok((msgs, writer))
+    }
+
+    pub fn set_history(&self, id: &str, msgs: Vec<Msg>) -> Result<(), String> {
+        let (_, previous) = self.read_history(id)?;
+        save_validated(&self.file(id), Some(&previous), &encode_history(&msgs)?)
+    }
+
+    /// A summarizer can be away for an entire run. Checking whether a chat is
+    /// busy *now* does not catch a run that finished while it was away.
+    pub fn set_history_if_unchanged(&self, id: &str, expected: &[Msg], next: Vec<Msg>) -> Result<(), String> {
+        let (current, previous) = self.read_history(id)?;
+        let expected = encode_history(expected)?;
+        if expected != previous && expected != encode_history(&current)? {
+            return Err("Chat history changed. Reopen the chat and try again.".into());
         }
+        save_validated(&self.file(id), Some(&previous), &encode_history(&next)?)
     }
 
     /// The folder a chat really runs in: its own, else its project's, else the
@@ -343,7 +532,7 @@ impl SessionStore {
             .unwrap_or_else(|| self.current_project.clone());
         let pw = self.project_workspace(&pid);
         if pw.trim().is_empty() {
-            scratch_workspace()
+            self.scratch.clone()
         } else {
             pw
         }
@@ -369,11 +558,15 @@ impl SessionStore {
         // whichever one remains but keep their own folder. Reporting the name of
         // that fallback project would then be a plain lie, so flag the mismatch
         // and let the prompt describe the folder instead of the label.
-        let compared_workspace = if managed_base.is_empty() { workspace.as_str() } else { managed_base };
+        let compared_workspace = if managed_base.is_empty() {
+            workspace.as_str()
+        } else {
+            managed_base
+        };
         let detached = !proj_ws.trim().is_empty()
             && std::path::Path::new(compared_workspace) != std::path::Path::new(proj_ws.trim());
         ProjectContext {
-            scratch: is_scratch(&workspace),
+            scratch: self.is_scratch(&workspace),
             detached,
             name,
         }
@@ -387,12 +580,24 @@ impl SessionStore {
             .unwrap_or_default()
     }
 
-    pub fn set_model(&mut self, id: &str, model: &str, provider: &str) {
-        if let Some(s) = self.sessions.iter_mut().find(|x| x.id == id) {
+    pub fn set_model(&mut self, id: &str, model: &str, provider: &str) -> Result<(), String> {
+        if let Some(route) = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.route.as_ref()) {
+            if route.model != model || route.provider != provider {
+                return Err("Select a complete route to change this chat's model".into());
+            }
+        }
+        self.update_session(id, |s| {
             s.model = model.to_string();
             s.provider = provider.to_string();
-            self.save_index();
-        }
+        })
+    }
+
+    pub fn set_route(&mut self, id: &str, route: Route) -> Result<(), String> {
+        self.update_session(id, |s| {
+            s.model = route.model.clone();
+            s.provider = route.provider.clone();
+            s.route = Some(route);
+        })
     }
 
     /// Provider this chat picked its model from; empty means "resolve it".
@@ -404,11 +609,15 @@ impl SessionStore {
             .unwrap_or_default()
     }
 
-    pub fn set_state(&mut self, id: &str, state: &str) {
-        if let Some(s) = self.sessions.iter_mut().find(|x| x.id == id) {
-            s.state = state.to_string();
-            self.save_index();
-        }
+    pub fn set_state(&mut self, id: &str, state: &str) -> Result<(), String> {
+        self.update_session(id, |s| s.state = state.to_string())
+    }
+
+    pub fn start_run(&mut self, id: &str, run: &str) -> Result<(), String> {
+        self.update_session(id, |s| {
+            s.last_run = Some(run.to_owned());
+            s.state = "busy".into();
+        })
     }
 
     // ---- projects ----
@@ -424,7 +633,7 @@ impl SessionStore {
                     "name": p.name,
                     "workspace": p.workspace,
                     "created": p.created,
-                    "scratch": is_scratch(&p.workspace),
+                    "scratch": self.is_scratch(&p.workspace),
                 })
             })
             .collect()
@@ -442,64 +651,80 @@ impl SessionStore {
         self.project_workspace(&self.current_project)
     }
 
-    pub fn project_create(&mut self, name: &str, workspace: &str) -> ProjectMeta {
-        let id = format!("p{}", now_ms());
+    fn new_project(&self, name: &str, workspace: &str) -> ProjectMeta {
+        let created = now_ms();
+        let mut seq = created;
+        let mut id = format!("p{seq}");
+        while self.projects.iter().any(|p| p.id == id) {
+            seq += 1;
+            id = format!("p{seq}");
+        }
         // No folder means "not a project": use the scratch area rather than the
         // launch directory, which changes depending on how the app was started.
         let ws = if workspace.trim().is_empty() {
-            scratch_workspace()
+            self.scratch.clone()
         } else {
             absolute_workspace(workspace)
         };
         let nm = if !name.trim().is_empty() {
             name.trim().to_string()
-        } else if is_scratch(&ws) {
+        } else if self.is_scratch(&ws) {
             DEFAULT_PROJECT.to_string()
         } else {
             basename_of(&ws)
         };
-        let meta = ProjectMeta {
-            id: id.clone(),
+        ProjectMeta {
+            id,
             name: nm,
             workspace: ws,
-            created: now_ms(),
-        };
-        self.projects.push(meta.clone());
-        self.current_project = id;
-        self.save_index();
-        meta
+            created,
+        }
+    }
+
+    pub fn project_create(&mut self, name: &str, workspace: &str) -> Result<ProjectMeta, String> {
+        let meta = self.new_project(name, workspace);
+        self.update_index(|next| {
+            next.current_project = meta.id.clone();
+            next.projects.push(meta.clone());
+        })?;
+        Ok(meta)
     }
 
     /// Repoint a project (and its chats) at another folder. Chats copy the
     /// workspace when they are created, so they have to move too or they keep
     /// running against the old, possibly missing, directory.
-    pub fn project_set_workspace(&mut self, id: &str, workspace: &str) -> bool {
+    pub fn project_set_workspace(&mut self, id: &str, workspace: &str) -> Result<bool, String> {
+        let Some(i) = self.projects.iter().position(|p| p.id == id) else {
+            return Ok(false);
+        };
         let ws = if workspace.trim().is_empty() {
-            scratch_workspace()
+            self.scratch.clone()
         } else {
             absolute_workspace(workspace)
         };
-        let Some(p) = self.projects.iter_mut().find(|p| p.id == id) else {
-            return false;
-        };
-        p.workspace = ws.clone();
-        for s in self.sessions.iter_mut().filter(|s| s.project == id && !s.managed_worktree) {
-            s.workspace = ws.clone();
-        }
-        self.save_index();
-        true
+        self.update_index(|next| {
+            for s in next
+                .sessions
+                .iter_mut()
+                .filter(|s| s.project == id && !s.managed_worktree)
+            {
+                s.workspace = ws.clone();
+            }
+            next.projects[i].workspace = ws;
+        })?;
+        Ok(true)
     }
 
-    pub fn project_rename(&mut self, id: &str, name: &str) -> bool {
+    pub fn project_rename(&mut self, id: &str, name: &str) -> Result<bool, String> {
         let nm = name.trim();
-        if !nm.is_empty() {
-            if let Some(p) = self.projects.iter_mut().find(|p| p.id == id) {
-                p.name = nm.to_string();
-                self.save_index();
-                return true;
-            }
+        if nm.is_empty() {
+            return Ok(false);
         }
-        false
+        let Some(i) = self.projects.iter().position(|p| p.id == id) else {
+            return Ok(false);
+        };
+        self.update_index(|next| next.projects[i].name = nm.to_string())?;
+        Ok(true)
     }
 
     /// Delete a project; its chats are moved to the first remaining project
@@ -511,43 +736,80 @@ impl SessionStore {
     /// The scratch project is exempt: it is the guaranteed home for work that
     /// belongs to no repository, and chats orphaned by any other deletion land
     /// there, so removing it would leave nowhere for them to go.
-    pub fn project_remove(&mut self, id: &str) -> bool {
-        if self.projects.iter().any(|p| p.id == id && is_scratch(&p.workspace)) {
-            return false;
+    pub fn project_remove(&mut self, id: &str) -> Result<bool, String> {
+        let Some(project) = self.projects.iter().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        if self.is_scratch(&project.workspace) {
+            return Ok(false);
         }
-        if self.projects.len() <= 1 {
-            return false;
-        }
-        let fallback = self.projects.iter().find(|p| p.id != id).map(|p| p.id.clone());
-        self.projects.retain(|p| p.id != id);
-        if let Some(fb) = fallback {
-            for s in self.sessions.iter_mut() {
+        let Some(fallback) = self.projects.iter().find(|p| p.id != id) else {
+            return Ok(false);
+        };
+        let fb = fallback.id.clone();
+        self.update_index(|next| {
+            next.projects.retain(|p| p.id != id);
+            for s in &mut next.sessions {
                 if s.project == id {
                     s.project = fb.clone();
                 }
             }
-            if self.current_project == id {
-                self.current_project = fb;
+            if next.current_project == id {
+                next.current_project = fb;
             }
-        }
-        // The open chat needs no repair here: chats outlive their project, so
-        // whichever one was selected is still there. (This used to compare the
-        // selected *chat* id against a *project* id, which never matched.)
-        self.save_index();
-        true
+        })?;
+        Ok(true)
     }
 
-    pub fn project_switch(&mut self, id: &str) -> bool {
-        if self.projects.iter().any(|p| p.id == id) {
-            self.current_project = id.to_string();
-            self.save_index();
-            true
-        } else {
-            false
+    pub fn project_switch(&mut self, id: &str) -> Result<bool, String> {
+        if !self.projects.iter().any(|p| p.id == id) {
+            return Ok(false);
         }
+        self.update_index(|next| next.current_project = id.to_string())?;
+        Ok(true)
     }
 
     // ---- sessions ----
+    fn new_session_id(&self) -> Result<String, String> {
+        // Preserve the legacy id format, but do not rely on millisecond
+        // granularity for uniqueness or overwrite an unindexed history.
+        let mut seq = now_ms();
+        loop {
+            let id = format!("s{seq}");
+            let path = self.file(&id);
+            let occupied = |path: &Path| {
+                path.try_exists()
+                    .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))
+            };
+            if !self.sessions.iter().any(|s| s.id.eq_ignore_ascii_case(&id))
+                && !occupied(&path)?
+                && !occupied(&backup_path(&path))?
+                && !occupied(&path.with_added_extension("lock"))?
+            {
+                return Ok(id);
+            }
+            seq += 1;
+        }
+    }
+
+    fn insert_session(&mut self, meta: SessionMeta, history: &[Msg]) -> Result<SessionMeta, String> {
+        let path = self.file(&meta.id);
+        let bytes = encode_history(history)?;
+        // First commit the new record. An interruption can leave an orphan,
+        // never a newly published chat without a history.
+        save_validated(&path, None, &bytes)?;
+        if let Err(error) = self.update_index(|next| {
+            next.sessions.push(meta.clone());
+            next.current = meta.id.clone();
+        }) {
+            if read_optional(&path)?.as_deref() == Some(&bytes) {
+                fs::remove_file(&path).map_err(|e| format!("{error}; cannot clean up {}: {e}", path.display()))?;
+            }
+            return Err(error);
+        }
+        Ok(meta)
+    }
+
     /// Create a chat in the current project. It copies the project's folder up
     /// front so the chat is pinned to it: an unresolved workspace would be
     /// filled in later from global config, i.e. from the wrong project.
@@ -561,19 +823,32 @@ impl SessionStore {
         model: &str,
         provider: &str,
         worktree_pending: bool,
-    ) -> SessionMeta {
-        let id = format!("s{}", now_ms());
+    ) -> Result<SessionMeta, String> {
+        let id = self.new_session_id()?;
         let ws = if workspace.trim().is_empty() {
             let p = self.current_project_workspace();
-            if p.trim().is_empty() { scratch_workspace() } else { p }
+            if p.trim().is_empty() {
+                self.scratch.clone()
+            } else {
+                p
+            }
         } else {
             absolute_workspace(workspace)
         };
-        let n = self.sessions.iter().filter(|s| s.project == self.current_project).count() + 1;
+        let n = self
+            .sessions
+            .iter()
+            .filter(|s| s.project == self.current_project)
+            .count()
+            + 1;
         let meta = SessionMeta {
-            id: id.clone(),
+            id,
             name: if name.trim().is_empty() {
-                if n == 1 { "New task".to_string() } else { format!("New task {n}") }
+                if n == 1 {
+                    "New task".to_string()
+                } else {
+                    format!("New task {n}")
+                }
             } else {
                 name.trim().to_string()
             },
@@ -582,17 +857,15 @@ impl SessionStore {
             project: self.current_project.clone(),
             model: model.trim().to_string(),
             provider: provider.trim().to_string(),
+            route: None,
+            last_run: None,
             state: String::new(),
             managed_worktree: false,
             worktree_base: String::new(),
             worktree_branch: String::new(),
             worktree_pending,
         };
-        self.set_history(&id, Vec::new());
-        self.sessions.push(meta.clone());
-        self.current = id;
-        self.save_index();
-        meta
+        self.insert_session(meta, &[])
     }
 
     /// Chats for the UI, tagged with whether they are detached. Derived from the
@@ -609,6 +882,8 @@ impl SessionStore {
                     "workspace": s.workspace,
                     "project": s.project,
                     "model": s.model,
+                    "provider": s.provider,
+                    "route": s.route,
                     "state": s.state,
                     "managed_worktree": s.managed_worktree,
                     "worktree_pending": s.worktree_pending,
@@ -618,24 +893,18 @@ impl SessionStore {
             .collect()
     }
 
-#[allow(dead_code)]
-    pub fn sessions_in(&self, project: &str) -> Vec<SessionMeta> {        self.sessions
-            .iter()
-            .filter(|s| s.project == project)
-            .cloned()
-            .collect()
+    #[allow(dead_code)]
+    pub fn sessions_in(&self, project: &str) -> Vec<SessionMeta> {
+        self.sessions.iter().filter(|s| s.project == project).cloned().collect()
     }
 
-    pub fn rename_session(&mut self, id: &str, name: &str) -> bool {
+    pub fn rename_session(&mut self, id: &str, name: &str) -> Result<bool, String> {
         let nm = name.trim();
-        if !nm.is_empty() {
-            if let Some(s) = self.sessions.iter_mut().find(|x| x.id == id) {
-                s.name = nm.to_string();
-                self.save_index();
-                return true;
-            }
+        if nm.is_empty() || !self.sessions.iter().any(|s| s.id == id) {
+            return Ok(false);
         }
-        false
+        self.update_session(id, |s| s.name = nm.to_string())?;
+        Ok(true)
     }
 
     pub fn session(&self, id: &str) -> Option<SessionMeta> {
@@ -648,78 +917,114 @@ impl SessionStore {
         workspace: &str,
         base: &str,
         branch: &str,
-    ) -> Option<SessionMeta> {
-        let session = self.sessions.iter_mut().find(|s| s.id == id)?;
-        session.workspace = workspace.to_string();
-        session.managed_worktree = true;
-        session.worktree_base = base.to_string();
-        session.worktree_branch = branch.to_string();
-        session.worktree_pending = false;
-        let result = session.clone();
-        self.save_index();
-        Some(result)
+    ) -> Result<Option<SessionMeta>, String> {
+        if !self.sessions.iter().any(|s| s.id == id) {
+            return Ok(None);
+        }
+        self.update_session(id, |session| {
+            session.workspace = workspace.to_string();
+            session.managed_worktree = true;
+            session.worktree_base = base.to_string();
+            session.worktree_branch = branch.to_string();
+            session.worktree_pending = false;
+        })?;
+        Ok(self.session(id))
     }
 
     /// Record whether this task is still owed a managed worktree. Cleared once
     /// one exists, and also when the answer is settled the other way (the
     /// project is not a Git repository, or worktrees have been turned off), so
     /// the check is not repeated on every run.
-    pub fn set_worktree_pending(&mut self, id: &str, pending: bool) -> bool {
-        let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else {
-            return false;
+    pub fn set_worktree_pending(&mut self, id: &str, pending: bool) -> Result<bool, String> {
+        let Some(session) = self.sessions.iter().find(|s| s.id == id) else {
+            return Ok(false);
         };
-        if session.worktree_pending == pending {
-            return true;
+        if session.worktree_pending != pending {
+            self.update_session(id, |s| s.worktree_pending = pending)?;
         }
-        session.worktree_pending = pending;
-        self.save_index();
-        true
+        Ok(true)
     }
 
     /// Non-summarising fallback: keep system + the most recent messages. Only a
     /// safety net for when the model-backed `compact_session` is unavailable.
-    pub fn compact(&self, id: &str) -> usize {
-        let h = self.get_history(id);
+    pub fn compact(&self, id: &str) -> Result<usize, String> {
+        let h = self.get_history(id)?;
         let non_system = h.iter().filter(|m| m.role != "system").count();
         if non_system > crate::engine::KEEP_RECENT + crate::engine::MIN_COMPACT_GAIN {
             let split = crate::engine::keep_split(&h, crate::engine::agent::default_context_window());
             if split == 0 {
-                return h.len();
+                return Ok(h.len());
             }
             let system: Vec<Msg> = h.iter().filter(|m| m.role == "system").cloned().collect();
             let kept = h[split..].to_vec();
             let mut out = system;
             out.extend(kept);
-            let n = out.len(); self.set_history(id, out); n
+            let n = out.len();
+            self.set_history_if_unchanged(id, &h, out)?;
+            Ok(n)
         } else {
-            h.len()
+            Ok(h.len())
         }
     }
 
-    pub fn switch(&mut self, id: &str) -> bool {
-        if self.sessions.iter().any(|s| s.id == id) {
-            self.current = id.to_string();
-            self.save_index();
-            true
-        } else {
-            false
-        }
+    pub fn switch(&mut self, id: &str) -> Result<bool, String> {
+        let Some(chat) = self.sessions.iter().find(|s| s.id == id) else {
+            return Ok(false);
+        };
+        let project = chat.project.clone();
+        self.update_index(|next| {
+            next.current = id.to_string();
+            next.current_project = project;
+        })?;
+        Ok(true)
     }
 
-    pub fn remove(&mut self, id: &str) {
-        self.sessions.retain(|s| s.id != id);
-        let _ = std::fs::remove_file(self.file(id));
-        if self.current == id {
-            self.current = self.sessions.first().map(|s| s.id.clone()).unwrap_or_default();
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        if !self.sessions.iter().any(|s| s.id == id) {
+            return Err("session not found".into());
         }
-        self.save_index();
+        self.update_index(|next| {
+            next.sessions.retain(|s| s.id != id);
+            if next.current == id {
+                next.current = next
+                    .sessions
+                    .iter()
+                    .find(|s| s.project == next.current_project)
+                    .or_else(|| next.sessions.first())
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default();
+            }
+        })?;
+        // Never delete history if the durable index still points at it.
+        let path = self.file(id);
+        let backup = backup_path(&path);
+        for file in [
+            path.with_added_extension("tmp"),
+            backup.with_added_extension("tmp"),
+            backup,
+            path,
+        ] {
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Chat removed from index, but cannot delete {}: {e}",
+                        file.display()
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
-    pub fn fork(&mut self, id: &str, name: &str, worktree_pending: bool) -> Option<SessionMeta> {
-        let src = self.sessions.iter().find(|s| s.id == id).cloned()?;
-        let history = self.get_history(id);
+    pub fn fork(&mut self, id: &str, name: &str, worktree_pending: bool) -> Result<Option<SessionMeta>, String> {
+        let Some(src) = self.session(id) else {
+            return Ok(None);
+        };
+        let history = self.get_history(id)?;
         let meta = SessionMeta {
-            id: format!("s{}", now_ms()),
+            id: self.new_session_id()?,
             name: if name.trim().is_empty() {
                 format!("{} (fork)", src.name)
             } else {
@@ -734,51 +1039,50 @@ impl SessionStore {
             project: src.project,
             model: src.model,
             provider: src.provider,
-            state: src.state,
+            route: src.route,
+            last_run: None,
+            // A fork copies the transcript but has no live run of its own.
+            state: if src.state == "busy" { "error".into() } else { src.state },
             managed_worktree: false,
             worktree_base: String::new(),
             worktree_branch: String::new(),
             worktree_pending,
         };
-        self.set_history(&meta.id, history);
-        self.sessions.push(meta.clone());
-        self.current = meta.id.clone();
-        self.save_index();
-        Some(meta)
-    }
-}
-
-impl Default for SessionStore {
-    fn default() -> Self {
-        Self::new()
+        self.insert_session(meta, &history).map(Some)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::engine::persistence::TestDir;
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    /// A store backed by a throwaway directory, so `migrate` can persist without
-    /// touching the developer's real `~/.e` index.
-    fn store(projects: Vec<ProjectMeta>, sessions: Vec<SessionMeta>) -> SessionStore {
-        let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("e-sessions-test-{}-{n}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        SessionStore {
-            index_file: dir.join("index.json"),
-            dir,
-            sessions,
-            projects,
-            current: String::new(),
-            current_project: String::new(),
+    /// Exercise the same loader and migration as startup, including a private
+    /// scratch folder rather than touching the developer's real `~/.e`.
+    fn store(projects: Vec<ProjectMeta>, sessions: Vec<SessionMeta>) -> (TestDir, SessionStore) {
+        let root = TestDir::new();
+        let dir = root.0.join("sessions");
+        fs::create_dir(&dir).unwrap();
+        for s in &sessions {
+            fs::write(dir.join(format!("{}.json", s.id)), b"[]").unwrap();
         }
+        let index = Index {
+            projects,
+            sessions,
+            ..Index::default()
+        };
+        fs::write(dir.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+        let st = SessionStore::open(&root.0).unwrap();
+        (root, st)
     }
 
     fn project(id: &str, name: &str, workspace: &str) -> ProjectMeta {
-        ProjectMeta { id: id.into(), name: name.into(), workspace: workspace.into(), created: 0 }
+        ProjectMeta {
+            id: id.into(),
+            name: name.into(),
+            workspace: workspace.into(),
+            created: 0,
+        }
     }
 
     fn session(id: &str, project: &str, workspace: &str) -> SessionMeta {
@@ -790,6 +1094,8 @@ mod tests {
             project: project.into(),
             model: String::new(),
             provider: String::new(),
+            route: None,
+            last_run: None,
             state: String::new(),
             managed_worktree: false,
             worktree_base: String::new(),
@@ -799,11 +1105,203 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_index_never_becomes_a_smaller_valid_store() {
+        let root = TestDir::new();
+        let dir = root.0.join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let index = dir.join("index.json");
+        fs::write(backup_path(&index), b"previous").unwrap();
+        for invalid in [
+            "{",
+            "{}",
+            r#"{"sessions":null}"#,
+            r#"{"sessions":[],"current":"s1"}"#,
+            r#"{"sessions":[],"current_project":"missing"}"#,
+            r#"{"sessions":[{"id":"s1","name":"ok","created":1},{"id":"broken"}]}"#,
+            r#"{"sessions":[],"projects":[{"id":"invalid"}]}"#,
+            r#"{"sessions":[{"id":"INDEX","name":"alias","created":1}]}"#,
+            r#"{"sessions":[{"id":"s1","name":"A","created":1},{"id":"S1","name":"B","created":2}]}"#,
+        ] {
+            fs::write(&index, invalid).unwrap();
+            assert!(SessionStore::open(&root.0).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&index).unwrap(), invalid);
+            assert_eq!(fs::read(backup_path(&index)).unwrap(), b"previous");
+        }
+    }
+
+    #[test]
+    fn missing_index_with_data_is_not_a_first_run() {
+        let root = TestDir::new();
+        let dir = root.0.join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let history = dir.join("s1.json");
+        fs::write(&history, b"[]").unwrap();
+        assert!(SessionStore::open(&root.0).is_err());
+        assert_eq!(fs::read(&history).unwrap(), b"[]");
+        fs::remove_file(&history).unwrap();
+        let checkout = root.0.join("worktrees").join("s1");
+        fs::create_dir_all(&checkout).unwrap();
+        assert!(SessionStore::open(&root.0).is_err());
+        assert!(checkout.is_dir());
+        assert!(!dir.join("index.json").exists());
+    }
+
+    #[test]
+    fn legacy_history_route_and_active_project_survive_migration_and_fork() {
+        let root = TestDir::new();
+        let dir = root.0.join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let legacy = br#"{"current":"s1","sessions":[{"id":"s1","name":"old","created":1}]}"#;
+        let history = br#"[{"role":"user","parts":[{"Text":"keep me"}]}]"#;
+        fs::write(dir.join("index.json"), legacy).unwrap();
+        fs::write(dir.join("s1.json"), history).unwrap();
+        let mut st = SessionStore::open(&root.0).unwrap();
+        assert_eq!(fs::read(dir.join("index.json.bak")).unwrap(), legacy);
+        assert!(st.session("s1").unwrap().route.is_none());
+        let project = st.project_create("active", "src").unwrap();
+        let route = Route {
+            version: 1,
+            provider: "chosen-provider".into(),
+            model: "shared-name".into(),
+            ..Route::default()
+        };
+        st.set_route("s1", route.clone()).unwrap();
+        assert_eq!(st.session_list_json()[0]["route"], serde_json::json!(route));
+        assert!(st.set_model("s1", "shared-name", "other-provider").is_err());
+        let fork = st.fork("s1", "", true).unwrap().unwrap();
+        assert_ne!(fork.id, "s1");
+        drop(st);
+
+        let st = SessionStore::open(&root.0).unwrap();
+        assert_eq!(st.current_project, project.id);
+        assert_eq!(st.current, fork.id);
+        for id in ["s1", &fork.id] {
+            assert_eq!(st.session(id).unwrap().route.as_ref(), Some(&route));
+            assert_eq!(st.model(id), route.model);
+            assert_eq!(st.provider(id), route.provider);
+            assert_eq!(st.get_history(id).unwrap()[0].plain_text_parts(), "keep me");
+        }
+        assert_eq!(fs::read(dir.join("s1.json")).unwrap(), history);
+    }
+
+    #[test]
+    fn an_unreadable_chat_cannot_be_overwritten_or_prevent_opening_other_chats() {
+        let (root, st) = store(
+            vec![project("p1", "Tasks", "")],
+            vec![session("s1", "p1", ""), session("s2", "p1", "")],
+        );
+        let damaged = st.file("s1");
+        st.set_history("s2", vec![Msg::text("user", "other chat")]).unwrap();
+        drop(st);
+        fs::write(&damaged, b"[{").unwrap();
+        let mut st = SessionStore::open(&root.0).unwrap();
+        assert!(st.get_history("s1").is_err());
+        assert!(st.set_history("s1", vec![]).is_err());
+        assert!(st.fork("s1", "", false).is_err());
+        assert_eq!(fs::read(&damaged).unwrap(), b"[{");
+        assert_eq!(st.get_history("s2").unwrap()[0].plain_text_parts(), "other chat");
+        fs::remove_file(&damaged).unwrap();
+        assert!(st.set_history("s1", vec![]).is_err());
+        assert!(!damaged.exists());
+    }
+
+    #[test]
+    fn failed_index_save_does_not_publish_changes_or_delete_history() {
+        let root = TestDir::new();
+        let mut st = SessionStore::open(&root.0).unwrap();
+        let id = st.current.clone();
+        let name = st.sessions[0].name.clone();
+        st.set_history(&id, vec![Msg::text("user", "still here")]).unwrap();
+        let index = st.dir.join("index.json");
+        let original = fs::read(&index).unwrap();
+        let blocked = index.with_added_extension("tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(st.rename_session(&id, "wrong").is_err());
+        assert!(st.set_route(&id, Route::default()).is_err());
+        assert!(st.remove(&id).is_err());
+        assert!(st.fork(&id, "wrong", false).is_err());
+        assert_eq!(st.sessions.len(), 1);
+        assert_eq!(st.sessions[0].name, name);
+        assert!(st.sessions[0].route.is_none());
+        assert_eq!(st.get_history(&id).unwrap()[0].plain_text_parts(), "still here");
+        assert_eq!(fs::read(&index).unwrap(), original);
+        let json_files = fs::read_dir(&st.dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "json")
+            })
+            .count();
+        assert_eq!(json_files, 2, "a failed fork must not leave a new transcript");
+        fs::remove_dir(blocked).unwrap();
+
+        fs::write(&index, b"external edit").unwrap();
+        assert!(st.set_state(&id, "busy").is_err());
+        assert_eq!(fs::read(&index).unwrap(), b"external edit");
+        assert!(st.sessions[0].state.is_empty());
+    }
+
+    #[test]
+    fn stale_compaction_and_late_saves_cannot_replace_or_resurrect_a_chat() {
+        let root = TestDir::new();
+        let mut st = SessionStore::open(&root.0).unwrap();
+        let id = st.current.clone();
+        let file = st.file(&id);
+        st.set_history(&id, vec![Msg::text("user", "before")]).unwrap();
+        let previous = st.get_history(&id).unwrap();
+        st.set_history(&id, vec![Msg::text("user", "after")]).unwrap();
+        assert!(st.set_history_if_unchanged(&id, &previous, vec![]).is_err());
+        let current = st.get_history(&id).unwrap();
+        assert_eq!(current[0].plain_text_parts(), "after");
+        st.set_history_if_unchanged(&id, &current, vec![Msg::text("user", "summary")])
+            .unwrap();
+        assert_eq!(fs::read(backup_path(&file)).unwrap(), encode_history(&current).unwrap());
+        st.remove(&id).unwrap();
+        assert!(st.set_history(&id, current).is_err());
+        assert!(!file.exists());
+        assert!(!backup_path(&file).exists());
+    }
+
+    #[test]
+    fn interrupted_tool_repair_is_durable_or_reports_a_save_failure() {
+        use crate::engine::{Part, ToolCall, INTERRUPTED_TOOL_RESULT};
+        let root = TestDir::new();
+        let mut st = SessionStore::open(&root.0).unwrap();
+        let id = st.current.clone();
+        let file = st.file(&id);
+        let partial = vec![Msg::assistant(vec![Part::ToolCall(ToolCall {
+            id: "one".into(),
+            name: "synthetic".into(),
+            arguments: serde_json::json!({}),
+        })])];
+        st.set_state(&id, "busy").unwrap();
+        st.set_history(&id, partial.clone()).unwrap();
+        assert_eq!(st.get_history(&id).unwrap().len(), 1, "a live call is not interrupted");
+        st.set_history_if_unchanged(&id, &partial, partial.clone()).unwrap();
+        drop(st);
+        let st = SessionStore::open(&root.0).unwrap();
+        let lock = exclusive_lock(&file.with_added_extension("lock")).unwrap();
+        assert!(st.get_history(&id).is_err());
+        assert_eq!(fs::read(&file).unwrap(), encode_history(&partial).unwrap());
+        drop(lock);
+        let repaired = st.get_history(&id).unwrap();
+        assert!(
+            matches!(&repaired[1].parts[0], Part::ToolResult { content, .. } if content == INTERRUPTED_TOOL_RESULT)
+        );
+        assert_eq!(fs::read(&file).unwrap(), encode_history(&repaired).unwrap());
+        assert_eq!(fs::read(backup_path(&file)).unwrap(), encode_history(&partial).unwrap());
+    }
+
+    #[test]
     fn folderless_default_becomes_tasks_with_a_scratch_folder() {
-        let mut st = store(vec![project("p1", "Default", "")], vec![]);
-        st.migrate();
+        let (root, st) = store(vec![project("p1", "Default", "")], vec![]);
         assert_eq!(st.projects[0].name, DEFAULT_PROJECT);
-        assert_eq!(st.projects[0].workspace, scratch_workspace());
+        assert_eq!(st.projects[0].workspace, root.0.join("tasks").to_string_lossy());
+        assert!(root.0.join("tasks").is_dir());
     }
 
     #[test]
@@ -829,25 +1327,28 @@ mod tests {
     /// it has to outlive every other project.
     #[test]
     fn the_scratch_project_cannot_be_removed_but_others_can() {
-        let mut st = store(
+        let (_root, mut st) = store(
             vec![project("p1", "Default", ""), project("p2", "mascot", "C:/src/mascot")],
             vec![],
         );
-        st.migrate();
-
-        assert!(!st.project_remove("p1"), "the scratch project must survive delete");
+        assert!(
+            !st.project_remove("p1").unwrap(),
+            "the scratch project must survive delete"
+        );
         assert!(st.projects.iter().any(|p| p.id == "p1"));
-        assert!(st.project_remove("p2"), "ordinary projects are still removable");
+        assert!(
+            st.project_remove("p2").unwrap(),
+            "ordinary projects are still removable"
+        );
         assert_eq!(st.projects.len(), 1);
     }
 
     #[test]
     fn a_real_project_named_default_is_left_alone() {
-        let mut st = store(
+        let (_root, st) = store(
             vec![project("p1", "Tasks", ""), project("p2", "Default", "C:/src/thing")],
             vec![],
         );
-        st.migrate();
         assert_eq!(st.projects[1].name, "Default");
         assert_eq!(st.projects[1].workspace, "C:/src/thing");
     }
@@ -856,23 +1357,20 @@ mod tests {
     /// to the global config workspace, i.e. some unrelated project's checkout.
     #[test]
     fn a_chat_without_a_folder_resolves_to_its_own_project() {
-        let mut st = store(
+        let (_root, st) = store(
             vec![project("p1", "Tasks", ""), project("p2", "mascot", "C:/src/mascot")],
             vec![session("s1", "p1", ""), session("s2", "p2", "")],
         );
-        st.migrate();
-        assert_eq!(st.resolved_workspace("s1"), scratch_workspace());
+        assert_eq!(st.resolved_workspace("s1"), st.scratch);
         assert_eq!(st.resolved_workspace("s2"), "C:/src/mascot");
     }
 
     #[test]
     fn project_context_distinguishes_scratch_from_a_real_project() {
-        let mut st = store(
+        let (_root, st) = store(
             vec![project("p1", "Default", ""), project("p2", "mascot", "C:/src/mascot")],
             vec![session("s1", "p1", ""), session("s2", "p2", "")],
         );
-        st.migrate();
-
         let tasks = st.project_context("s1");
         assert_eq!(tasks.name, DEFAULT_PROJECT);
         assert!(tasks.scratch);
@@ -886,10 +1384,9 @@ mod tests {
     /// up in the default bucket rather than disappearing from the sidebar.
     #[test]
     fn orphan_chats_are_adopted_by_the_default_project() {
-        let mut st = store(vec![project("p1", "Chats", "")], vec![session("s1", "", "")]);
-        st.migrate();
+        let (_root, st) = store(vec![project("p1", "Chats", "")], vec![session("s1", "", "")]);
         assert_eq!(st.sessions[0].project, "p1");
-        assert_eq!(st.resolved_workspace("s1"), scratch_workspace());
+        assert_eq!(st.resolved_workspace("s1"), st.scratch);
     }
 
     /// Relative folders resolve against the launch directory, so the same index
@@ -899,19 +1396,17 @@ mod tests {
     #[test]
     fn resolvable_relative_project_folders_are_pinned_to_absolute_paths() {
         // `cargo test` runs with the package root as cwd, so `src` exists.
-        let mut st = store(vec![project("p1", "Tasks", ""), project("p2", "rel", "src")], vec![]);
-        st.migrate();
+        let (_root, st) = store(vec![project("p1", "Tasks", ""), project("p2", "rel", "src")], vec![]);
         assert!(std::path::Path::new(&st.projects[1].workspace).is_absolute());
         assert!(std::path::Path::new(&st.projects[1].workspace).is_dir());
     }
 
     #[test]
     fn a_broken_relative_folder_is_left_for_the_user_to_repoint() {
-        let mut st = store(
+        let (_root, st) = store(
             vec![project("p1", "Tasks", ""), project("p2", "0xAlpha", "0xAlpha")],
             vec![],
         );
-        st.migrate();
         assert_eq!(st.projects[1].workspace, "0xAlpha");
     }
 
@@ -919,14 +1414,13 @@ mod tests {
     /// member of whichever project it was refiled under would be a lie.
     #[test]
     fn a_chat_whose_project_was_deleted_is_reported_as_detached() {
-        let mut st = store(
+        let (_root, mut st) = store(
             vec![project("p1", "Tasks", ""), project("p2", "mascot", "C:/src/mascot")],
             vec![session("s1", "p2", "")],
         );
-        st.migrate();
         assert!(!st.project_context("s1").detached);
 
-        assert!(st.project_remove("p2"));
+        assert!(st.project_remove("p2").unwrap());
 
         let ctx = st.project_context("s1");
         assert_eq!(st.resolved_workspace("s1"), "C:/src/mascot", "folder must be kept");
@@ -936,11 +1430,10 @@ mod tests {
 
     #[test]
     fn a_chat_sitting_in_its_own_projects_folder_is_not_detached() {
-        let mut st = store(
+        let (_root, st) = store(
             vec![project("p1", "Tasks", ""), project("p2", "mascot", "C:/src/mascot")],
             vec![session("s1", "p2", ""), session("s2", "p1", "")],
         );
-        st.migrate();
         assert!(!st.project_context("s1").detached);
         assert!(!st.project_context("s2").detached);
     }
@@ -950,38 +1443,60 @@ mod tests {
     /// settled by hand either.
     #[test]
     fn a_chat_left_busy_by_a_crash_does_not_come_back_running() {
-        let mut st = store(vec![project("p1", "Tasks", "")], vec![session("s1", "p1", "")]);
-        st.set_state("s1", "busy");
-        st.save_index();
+        let (root, mut st) = store(vec![project("p1", "Tasks", "")], vec![session("s1", "p1", "")]);
+        st.set_state("s1", "busy").unwrap();
+        assert!(
+            SessionStore::open(&root.0).is_err(),
+            "a competing writer must not settle a live run"
+        );
+        drop(st);
+        let reloaded = SessionStore::open(&root.0).unwrap();
 
-        let mut reloaded = store(Vec::new(), Vec::new());
-        reloaded.index_file = st.index_file.clone();
-        reloaded.load();
-
-        let state = &reloaded.sessions.iter().find(|s| s.id == "s1").expect("chat survives").state;
+        let state = &reloaded
+            .sessions
+            .iter()
+            .find(|s| s.id == "s1")
+            .expect("chat survives")
+            .state;
         assert_ne!(state, "busy", "a run cannot outlive the process that owned it");
         assert_eq!(state, "error", "the interrupted run should be visible as one");
+        let persisted: Index = serde_json::from_slice(&fs::read(reloaded.dir.join("index.json")).unwrap()).unwrap();
+        assert_eq!(persisted.sessions[0].state, "error");
     }
 
     /// Deleting a project must not disturb the open chat; chats survive it.
     #[test]
     fn deleting_a_project_keeps_the_selected_chat() {
-        let mut st = store(
+        let (_root, mut st) = store(
             vec![project("p1", "Tasks", ""), project("p2", "mascot", "C:/src/mascot")],
             vec![session("s1", "p2", ""), session("s2", "p1", "")],
         );
-        st.migrate();
-        st.current = "s1".into();
-        st.project_remove("p2");
+        st.switch("s1").unwrap();
+        st.project_remove("p2").unwrap();
         assert_eq!(st.current, "s1");
         assert_eq!(st.sessions.len(), 2, "chats are kept, not deleted");
     }
 
     #[test]
+    fn deleting_a_chat_needs_consent_for_the_actual_managed_worktree() {
+        let mut chat = session("s1", "p1", r"C:\work\project");
+        assert!(chat.check_delete_target(None).is_ok());
+        chat.managed_worktree = true;
+        chat.workspace = r"C:\work\copies\s1".into();
+        assert!(chat.check_delete_target(None).is_err());
+        assert!(chat.check_delete_target(Some(r"C:\work\project")).is_err());
+        assert!(chat.check_delete_target(Some(&chat.workspace)).is_ok());
+    }
+
+    #[test]
     fn a_new_chat_inherits_the_current_projects_folder() {
-        let mut st = store(vec![project("p2", "mascot", "C:/src/mascot")], vec![]);
-        st.current_project = "p2".into();
-        let meta = st.create("", "", "", "", false);
+        let (_root, mut st) = store(
+            vec![project("p1", "Tasks", ""), project("p2", "mascot", "C:/src/mascot")],
+            vec![session("s1", "p2", "")],
+        );
+        st.project_switch("p1").unwrap();
+        assert!(st.switch("s1").unwrap());
+        let meta = st.create("", "", "", "", false).unwrap();
         assert_eq!(meta.project, "p2");
         assert_eq!(st.resolved_workspace(&meta.id), "C:/src/mascot");
     }
@@ -990,14 +1505,14 @@ mod tests {
     /// project folder: nothing is checked out until it is first used.
     #[test]
     fn a_promised_worktree_is_recorded_rather_than_built() {
-        let mut st = store(vec![project("p2", "mascot", "C:/src/mascot")], vec![]);
-        st.current_project = "p2".into();
-        let meta = st.create("", "", "", "", true);
+        let (_root, mut st) = store(vec![project("p2", "mascot", "C:/src/mascot")], vec![]);
+        let meta = st.create("", "", "", "", true).unwrap();
         assert!(meta.worktree_pending);
         assert!(!meta.managed_worktree);
         assert_eq!(meta.workspace, "C:/src/mascot");
 
-        st.set_managed_worktree(&meta.id, "C:/wt/s1", "C:/src/mascot", "e/s1");
+        st.set_managed_worktree(&meta.id, "C:/wt/s1", "C:/src/mascot", "e/s1")
+            .unwrap();
         let after = st.session(&meta.id).unwrap();
         assert!(!after.worktree_pending, "the promise is kept once, not every run");
         assert!(after.managed_worktree);

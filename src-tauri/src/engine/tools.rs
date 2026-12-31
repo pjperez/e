@@ -7,16 +7,24 @@ use std::sync::{Arc, Mutex};
 
 use crate::engine::jobs;
 
-/// Upper bound on how much captured output one synchronous command returns.
-/// The old implementation returned everything it printed; a chatty build
-/// could drown the transcript. 100k chars matches the read_file cap's order
-/// of magnitude, and anything bigger genuinely needs the background path.
-pub const SYNC_MAX: usize = 100_000;
+/// Upper bound on how much captured output one synchronous command keeps in
+/// memory. What reaches the conversation is capped separately, by
+/// `cap_output`, which saves the full text to a file first.
+pub const SYNC_MAX: usize = 1_000_000;
+
+/// Most a tool result may put into the conversation — Pi's limits. A result
+/// stays in the history and is resent with every later request, so anything
+/// bigger is saved to a file and the result carries an excerpt plus the
+/// path; the model reads more with read_file offset/limit only if it needs
+/// to. Capped where it is produced, so the transcript is exactly what the
+/// model is sent.
+pub const OUTPUT_MAX_BYTES: usize = 50_000;
+pub const OUTPUT_MAX_LINES: usize = 2_000;
 
 /// Tools that change the workspace and therefore pause for the user's
 /// approval (unless the chat runs YOLO). Shared by the agent loop and by
 /// codemode, so a script's calls are gated exactly like the model's own.
-pub const RISKY: [&str; 2] = ["powershell", "write_file"];
+pub const RISKY: [&str; 3] = ["powershell", "write_file", "edit_file"];
 
 /// Minimal context handed to every tool when it runs.
 #[derive(Clone, Default)]
@@ -29,6 +37,9 @@ pub struct ToolContext {
     /// tools to the same fence, instead of pausing for approvals. Already
     /// conjoined with availability by the time it reaches a tool.
     pub sandbox: bool,
+    /// Set when the user presses Stop. Only tools that block for a long
+    /// time (process_poll) watch it.
+    pub cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ToolContext {
@@ -107,6 +118,7 @@ impl ToolRegistry {
         r.register(ProcessKillTool);
         r.register(ReadFileTool);
         r.register(WriteFileTool);
+        r.register(EditFileTool);
         r.register(ListDirTool);
         r.register(SkillsTool);
         r.register(crate::engine::codemode::CodeModeTool);
@@ -129,7 +141,7 @@ impl ToolRegistry {
             // `shell` stays reserved even though it is no longer a built-in:
             // otherwise a plugin could quietly put a Bash-capable generic shell
             // back into the agent's advertised tool set.
-            if self.get(&d.name).is_some() || d.name == "shell" {
+            if self.get(&d.name).is_some() || d.name == "shell" || super::integrations::reserved(&d.name) {
                 refused.push(format!("{owner}: tool '{}' is already a built-in tool", d.name));
                 continue;
             }
@@ -197,6 +209,10 @@ impl ToolRegistry {
 
     /// OpenAI `tools` schema describing every registered tool with its params.
     pub fn openai_schema(&self, ctx: &ToolContext) -> Vec<Value> {
+        self.filtered_schema(ctx, |_| true)
+    }
+
+    pub(crate) fn filtered_schema(&self, ctx: &ToolContext, allowed: impl Fn(&str) -> bool) -> Vec<Value> {
         let entries: Vec<(String, Arc<dyn Tool>)> = self
             .tools
             .lock()
@@ -204,6 +220,7 @@ impl ToolRegistry {
             .unwrap_or_default();
         let mut schema: Vec<Value> = entries
             .iter()
+            .filter(|(name, _)| allowed(name))
             .map(|(name, t)| {
                 let params = t.parameters_for(ctx);
                 let mut s = json!({
@@ -231,6 +248,7 @@ impl ToolRegistry {
         let plugins: Vec<crate::engine::plugins::PluginToolDef> =
             self.plugin_tools.lock().map(|p| p.clone()).unwrap_or_default();
         for def in &plugins {
+            if !allowed(&def.name) { continue; }
             let params = if def.parameters.is_null() {
                 json!({ "type": "object" })
             } else {
@@ -322,12 +340,12 @@ impl Tool for PowerShellTool {
         let cwd = ctx.dir()?;
         if args.get("background").and_then(|b| b.as_bool()).unwrap_or(false) {
             let id = if ctx.sandbox {
-                jobs::start_contained(&cwd, &cmd)?
+                jobs::start_contained_for(&ctx.session, &cwd, &cmd)?
             } else {
-                jobs::start(&cwd, &cmd)?
+                jobs::start_for(&ctx.session, &cwd, &cmd)?
             };
             return Ok(format!(
-                "[job {id}] started in the background; the command keeps running.\nPoll with process_poll(id=\"{id}\", wait_ms=20000) for progress — its wait blocks so one long poll beats many short ones — and stop it with process_kill(id=\"{id}\") if needed."
+                "[job {id}] started in the background; the command keeps running.\nWait for it with one process_poll(id=\"{id}\") — it blocks until the job exits or prints something — and stop it with process_kill(id=\"{id}\") if needed."
             ));
         }
         if ctx.sandbox {
@@ -408,33 +426,38 @@ fn run_sync(cwd: &std::path::Path, cmd: &str) -> ToolResult {
     }
 }
 
-/// Long-poll one background job: block up to `wait_ms` for new output or
-/// exit, then report status plus everything printed since the last poll.
+/// Wait on one background job: block until it exits or its new output
+/// settles, then report status plus everything printed since the last poll.
 pub struct ProcessPollTool;
 impl Tool for ProcessPollTool {
     fn name(&self) -> &str {
         "process_poll"
     }
     fn description(&self) -> &str {
-        "Poll a background job started with powershell background:true. Blocks up to wait_ms (default 20000, max 25000) waiting for new output or exit, then returns the job's status and everything it printed since the previous poll. Prefer one long poll over repeated immediate ones, and do other work between polls instead of spinning."
+        "Wait for a background job started with powershell background:true. Blocks until the job exits, or has printed new output and then gone quiet for 10s, or 10 minutes pass — then returns its status and everything printed since the previous poll. One call covers the whole wait: never poll in a loop, since every poll costs a full model request."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
                 "id": { "type": "string", "description": "Job id returned by powershell background:true." },
-                "wait_ms": { "type": "integer", "description": "How long to wait for new output or exit before reporting (ms). Default 20000, max 25000." }
+                "wait_ms": { "type": "integer", "description": "Longest to wait (ms). Default and max 600000, min 120000." }
             },
             "required": ["id"]
         })
     }
-    fn run(&self, _ctx: &ToolContext, args: Value) -> ToolResult {
+    fn run(&self, ctx: &ToolContext, args: Value) -> ToolResult {
         let id = args.get("id").and_then(|i| i.as_str()).ok_or("missing 'id'")?;
-        let wait_ms = args.get("wait_ms").and_then(|w| w.as_u64()).unwrap_or(20_000);
-        let wait = std::time::Duration::from_millis(wait_ms.clamp(0, jobs::MAX_WAIT.as_millis() as u64));
-        jobs::poll(id, wait)
+        let max = jobs::MAX_WAIT.as_millis() as u64;
+        let wait_ms = args.get("wait_ms").and_then(|w| w.as_u64()).unwrap_or(max).clamp(MIN_POLL_WAIT_MS, max);
+        jobs::poll_for(&ctx.session, id, std::time::Duration::from_millis(wait_ms), &ctx.cancelled)
     }
 }
+
+/// Models copy the waits they see earlier in a chat, so a short `wait_ms`
+/// is raised rather than honoured: a 25s poll on a 20-minute job is ~50
+/// full-context model requests.
+const MIN_POLL_WAIT_MS: u64 = 120_000;
 
 /// Stop a background job's whole process tree.
 pub struct ProcessKillTool;
@@ -454,9 +477,9 @@ impl Tool for ProcessKillTool {
             "required": ["id"]
         })
     }
-    fn run(&self, _ctx: &ToolContext, args: Value) -> ToolResult {
+    fn run(&self, ctx: &ToolContext, args: Value) -> ToolResult {
         let id = args.get("id").and_then(|i| i.as_str()).ok_or("missing 'id'")?;
-        jobs::kill(id)
+        jobs::kill_for(&ctx.session, id)
     }
 }
 
@@ -465,25 +488,29 @@ fn resolve(ctx: &ToolContext, path: &str) -> Result<PathBuf, String> {
     Ok(if p.is_absolute() { p.to_path_buf() } else { ctx.dir()?.join(p) })
 }
 
-const MAX_FILE: u64 = 200_000;
-
 pub struct ReadFileTool;
 impl Tool for ReadFileTool {
     fn name(&self) -> &str {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read a text file from the workspace and return its contents (truncated if huge)."
+        "Read a text file. Returns up to 2000 lines / 50KB starting at offset (1-based line, default 1); when more remains it says which offset to continue from. Use offset/limit to page through big files instead of reading them whole."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
-            "properties": { "path": { "type": "string" } },
+            "properties": {
+                "path": { "type": "string" },
+                "offset": { "type": "integer", "description": "First line to return, 1-based. Default 1." },
+                "limit": { "type": "integer", "description": "Most lines to return. Default and max 2000." }
+            },
             "required": ["path"]
         })
     }
     fn run(&self, ctx: &ToolContext, args: Value) -> ToolResult {
         let path = args.get("path").and_then(|p| p.as_str()).ok_or("missing 'path'")?;
+        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+        let limit = args.get("limit").and_then(|v| v.as_u64()).map_or(OUTPUT_MAX_LINES, |l| (l as usize).clamp(1, OUTPUT_MAX_LINES));
         let full = resolve(ctx, path)?;
         if ctx.sandbox {
             crate::engine::mxc::read_allowed(&crate::engine::mxc::Policy::load(&ctx.workspace)?, &full)?;
@@ -493,13 +520,38 @@ impl Tool for ReadFileTool {
             return Err(format!("{path} is a directory, use list_dir"));
         }
         let data = std::fs::read(&full).map_err(|e| format!("{path}: {e}"))?;
-        let mut text = String::from_utf8_lossy(&data).to_string();
-        if data.len() as u64 > MAX_FILE {
-            let keep = MAX_FILE as usize;
-            text.truncate(keep);
-            text.push_str(&format!("\n… (truncated {} bytes)", data.len() - keep));
+        let text = String::from_utf8_lossy(&data);
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        if total == 0 {
+            return Ok(String::new());
         }
-        Ok(text)
+        if offset > total {
+            return Err(format!("{path} has {total} lines; offset {offset} is past the end"));
+        }
+        let mut out = String::new();
+        let mut end = offset - 1;
+        for l in lines.iter().skip(offset - 1).take(limit) {
+            if out.len() + l.len() + 1 > OUTPUT_MAX_BYTES && end >= offset {
+                break;
+            }
+            if l.len() > OUTPUT_MAX_BYTES {
+                let mut cut = OUTPUT_MAX_BYTES;
+                while !l.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&l[..cut]);
+                out.push_str(&format!(" [line truncated: {} bytes]\n", l.len()));
+            } else {
+                out.push_str(l);
+                out.push('\n');
+            }
+            end += 1;
+        }
+        if end < total {
+            out.push_str(&format!("[showing lines {offset}-{end} of {total}; continue with offset={}]", end + 1));
+        }
+        Ok(out)
     }
 }
 
@@ -509,7 +561,7 @@ impl Tool for WriteFileTool {
         "write_file"
     }
     fn description(&self) -> &str {
-        "Write text content to a file in the workspace, creating parent directories."
+        "Create a file, or replace one wholesale, in the workspace (parent directories are created). To change part of an existing file use edit_file instead: the whole content you send here stays in the conversation and is resent with every later request."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -536,6 +588,61 @@ impl Tool for WriteFileTool {
         }
         std::fs::write(&full, content.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
         Ok(format!("wrote {} bytes to {}", content.len(), path))
+    }
+}
+
+/// Change part of a file by exact replacement, so a one-line fix costs one
+/// line of conversation rather than a full rewrite of the file.
+pub struct EditFileTool;
+impl Tool for EditFileTool {
+    fn name(&self) -> &str {
+        "edit_file"
+    }
+    fn description(&self) -> &str {
+        "Edit an existing workspace file by replacing old_string with new_string. old_string must match the file exactly (whitespace included) and occur exactly once — include surrounding lines to make it unique — unless replace_all is true. Prefer this over write_file for any change to an existing file."
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "old_string": { "type": "string", "description": "Exact text to replace." },
+                "new_string": { "type": "string", "description": "Replacement text." },
+                "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring exactly one." }
+            },
+            "required": ["path", "old_string", "new_string"]
+        })
+    }
+    fn run(&self, ctx: &ToolContext, args: Value) -> ToolResult {
+        let path = args.get("path").and_then(|p| p.as_str()).ok_or("missing 'path'")?.to_string();
+        let old = args.get("old_string").and_then(|c| c.as_str()).ok_or("missing 'old_string'")?;
+        let new = args.get("new_string").and_then(|c| c.as_str()).ok_or("missing 'new_string'")?;
+        let all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+        if old.is_empty() {
+            return Err("old_string is empty; use write_file to create a file".into());
+        }
+        let full = resolve(ctx, &path)?;
+        if ctx.sandbox {
+            crate::engine::mxc::write_allowed(&crate::engine::mxc::Policy::load(&ctx.workspace)?, &ctx.workspace, &full)?;
+        }
+        let text = std::fs::read_to_string(&full).map_err(|e| format!("{path}: {e}"))?;
+        // Models often send LF where a Windows file has CRLF; match either.
+        let crlf = text.contains("\r\n") && !old.contains("\r\n");
+        let (old, new) = if crlf {
+            (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
+        } else {
+            (old.to_string(), new.to_string())
+        };
+        let count = text.matches(old.as_str()).count();
+        if count == 0 {
+            return Err(format!("old_string not found in {path}; read_file it and copy the text exactly"));
+        }
+        if count > 1 && !all {
+            return Err(format!("old_string occurs {count} times in {path}; add surrounding lines to make it unique, or pass replace_all"));
+        }
+        let out = if all { text.replace(old.as_str(), new.as_str()) } else { text.replacen(old.as_str(), new.as_str(), 1) };
+        std::fs::write(&full, out.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+        Ok(format!("edited {path}: replaced {} occurrence{}", if all { count } else { 1 }, if all && count != 1 { "s" } else { "" }))
     }
 }
 
@@ -638,6 +745,11 @@ impl Tool for SkillsTool {
 
 /// Run a tool, returning (success, output). Shared helper for plugin authors.
 pub fn run_tool(reg: &ToolRegistry, ctx: &ToolContext, name: &str, args: Value) -> (bool, String) {
+    let (ok, out) = run_tool_raw(reg, ctx, name, args);
+    (ok, cap_output(name, out))
+}
+
+fn run_tool_raw(reg: &ToolRegistry, ctx: &ToolContext, name: &str, args: Value) -> (bool, String) {
     // Clone the handle out and drop the registry lock before running: tools can
     // block for a long time (shell has a 120s cap) and must not stall the app.
     if let Some(t) = reg.get(name) {
@@ -654,6 +766,67 @@ pub fn run_tool(reg: &ToolRegistry, ctx: &ToolContext, name: &str, args: Value) 
     }
     let known = reg.names().join(", ");
     (false, format!("unknown tool: {name}. Available: {known}"))
+}
+
+/// Keep a tool result within `OUTPUT_MAX_*`. Command output keeps its tail —
+/// errors and summaries come last — anything else keeps its head. The full
+/// text goes to a file under the temp directory first, so nothing is lost.
+/// read_file pages itself, so it is never re-capped.
+pub fn cap_output(tool: &str, out: String) -> String {
+    let lines = out.lines().count();
+    if tool == "read_file" || (out.len() <= OUTPUT_MAX_BYTES && lines <= OUTPUT_MAX_LINES) {
+        return out;
+    }
+    let saved = save_full_output(tool, &out);
+    let tail = tool == "powershell";
+    let all: Vec<&str> = out.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut bytes = 0usize;
+    let order: Box<dyn Iterator<Item = &&str>> = if tail { Box::new(all.iter().rev()) } else { Box::new(all.iter()) };
+    for l in order {
+        if kept.len() >= OUTPUT_MAX_LINES || bytes + l.len() + 1 > OUTPUT_MAX_BYTES {
+            break;
+        }
+        bytes += l.len() + 1;
+        kept.push(l);
+    }
+    if tail {
+        kept.reverse();
+    }
+    let where_ = match &saved {
+        Ok(p) => format!("Full output ({} bytes, {lines} lines) saved to {p} — read_file it with offset/limit if you need more.", out.len()),
+        Err(e) => format!("Full output ({} bytes, {lines} lines) could not be saved: {e}", out.len()),
+    };
+    let what = if tail { "last" } else { "first" };
+    let body = kept.join("\n");
+    if tail {
+        format!("[output truncated: showing the {what} {} of {lines} lines. {where_}]\n{body}", kept.len())
+    } else {
+        format!("{body}\n[output truncated: showed the {what} {} of {lines} lines. {where_}]", kept.len())
+    }
+}
+
+/// Write a full tool result to `%TEMP%\e-output\`, pruning files older than
+/// a week so the folder cannot grow without bound.
+fn save_full_output(tool: &str, out: &str) -> Result<String, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join("e-output");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let week = std::time::Duration::from_secs(7 * 24 * 3600);
+        for e in rd.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week);
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let safe: String = tool.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    let path = dir.join(format!("{safe}-{ms}-{}.txt", N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::write(&path, out).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -814,11 +987,102 @@ mod tests {
         assert!(ok, "{out}");
         let id = extract_id(&out);
 
-        // Poll blocks for new output / exit and reports both.
-        let (ok, poll_out) = run_tool(&reg, &ctx(dir.to_str().unwrap()), "process_poll", json!({ "id": id, "wait_ms": 20000 }));
-        assert!(ok, "{poll_out}");
+        // A poll may wake for output before the process has exited.
+        assert!(jobs::poll_for("different-chat", &id, std::time::Duration::ZERO, &std::sync::atomic::AtomicBool::new(false)).is_err());
+        assert!(jobs::kill_for("different-chat", &id).is_err());
+        let mut poll_out = String::new();
+        for _ in 0..3 {
+            let (ok, output) = run_tool(&reg, &ctx(dir.to_str().unwrap()), "process_poll", json!({ "id": id, "wait_ms": 20000 }));
+            assert!(ok, "{output}");
+            poll_out.push_str(&output);
+            if output.contains("exited with code") { break; }
+        }
         assert!(poll_out.contains("exited with code 0"), "{poll_out}");
         assert!(poll_out.contains("cycle-marker"), "{poll_out}");
+    }
+
+    /// One poll covers a job that prints, pauses, then prints again and
+    /// exits — not one model round-trip per line of output.
+    #[test]
+    fn one_poll_waits_through_a_short_pause_until_exit() {
+        let reg = ToolRegistry::new();
+        let dir = std::env::temp_dir();
+        let (ok, out) = run_tool(
+            &reg,
+            &ctx(dir.to_str().unwrap()),
+            "powershell",
+            json!({ "command": "Write-Output first; Start-Sleep -Seconds 3; Write-Output second", "background": true }),
+        );
+        assert!(ok, "{out}");
+        let id = extract_id(&out);
+        let (ok, poll_out) = run_tool(&reg, &ctx(dir.to_str().unwrap()), "process_poll", json!({ "id": id, "wait_ms": 1000 }));
+        assert!(ok, "{poll_out}");
+        assert!(poll_out.contains("first") && poll_out.contains("second"), "{poll_out}");
+        assert!(poll_out.contains("exited with code 0"), "{poll_out}");
+    }
+
+    #[test]
+    fn edit_file_replaces_one_exact_match_and_keeps_crlf() {
+        let dir = std::env::temp_dir().join(format!("e-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\r\ntwo\r\nthree\r\ntwo\r\n").unwrap();
+        let reg = ToolRegistry::new();
+        let c = ctx(dir.to_str().unwrap());
+
+        let (ok, out) = run_tool(&reg, &c, "edit_file", json!({ "path": "a.txt", "old_string": "two", "new_string": "2" }));
+        assert!(!ok && out.contains("occurs 2 times"), "{out}");
+
+        let (ok, out) = run_tool(&reg, &c, "edit_file", json!({ "path": "a.txt", "old_string": "one\ntwo", "new_string": "1\nTWO" }));
+        assert!(ok, "{out}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1\r\nTWO\r\nthree\r\ntwo\r\n");
+
+        let (ok, out) = run_tool(&reg, &c, "edit_file", json!({ "path": "a.txt", "old_string": "missing", "new_string": "x" }));
+        assert!(!ok && out.contains("not found"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_output_is_capped_with_the_full_text_saved_to_disk() {
+        let out: String = (1..=5_000).map(|i| format!("line {i}\n")).collect();
+        let capped = cap_output("powershell", out.clone());
+        assert!(capped.len() <= OUTPUT_MAX_BYTES + 500, "{}", capped.len());
+        assert!(capped.contains("line 5000") && !capped.contains("line 1\n"), "command output keeps its tail");
+        let path = capped.split("saved to ").nth(1).and_then(|s| s.split(" — ").next()).expect("path in note");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), out);
+        let _ = std::fs::remove_file(path);
+
+        let head = cap_output("mcp_x_y", out.clone());
+        assert!(head.starts_with("line 1\n") && !head.contains("line 5000\n"), "other tools keep their head");
+        let small = "fine".to_string();
+        assert_eq!(cap_output("powershell", small.clone()), small);
+    }
+
+    #[test]
+    fn read_file_pages_with_offset_and_limit() {
+        let dir = std::env::temp_dir().join(format!("e-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = (1..=2_500).map(|i| format!("l{i}\n")).collect();
+        std::fs::write(dir.join("big.txt"), &text).unwrap();
+        let reg = ToolRegistry::new();
+        let c = ctx(dir.to_str().unwrap());
+
+        let (ok, first) = run_tool(&reg, &c, "read_file", json!({ "path": "big.txt" }));
+        assert!(ok && first.contains("l2000\n") && !first.contains("l2001"), "{}", &first[first.len() - 80..]);
+        assert!(first.contains("continue with offset=2001"));
+        let (ok, rest) = run_tool(&reg, &c, "read_file", json!({ "path": "big.txt", "offset": 2001, "limit": 10 }));
+        assert!(ok && rest.starts_with("l2001\n") && rest.contains("l2010\n") && !rest.contains("l2011"), "{rest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_interrupts_a_long_poll() {
+        let id = jobs::start(&std::env::temp_dir(), "Start-Sleep -Seconds 60").expect("start");
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        let began = std::time::Instant::now();
+        let out = jobs::poll(&id, jobs::MAX_WAIT, &stopped).expect("poll");
+        assert!(began.elapsed() < Duration::from_secs(5), "{out}");
+        assert!(out.contains("running"), "{out}");
+        let _ = jobs::kill(&id);
     }
 
     #[test]
@@ -883,7 +1147,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut seen = String::new();
         loop {
-            let out = jobs::poll(&id, Duration::from_millis(500)).expect("poll");
+            let out = jobs::poll(&id, Duration::from_millis(500), &std::sync::atomic::AtomicBool::new(false)).expect("poll");
             seen.push_str(&out);
             if out.contains("killed by request") {
                 break;

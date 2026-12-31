@@ -45,15 +45,23 @@ pub const MAX_JOBS: usize = 32;
 /// "check what that deploy printed".
 pub const RETAIN_FINISHED: Duration = Duration::from_secs(3600);
 
-/// Longest one poll may block waiting for new output. Well under the
-/// powershell tool's own 120s cap, so a poll can never be the call that
-/// times out.
-pub const MAX_WAIT: Duration = Duration::from_secs(25);
+/// Longest one poll may block. Every poll the model makes resends the whole
+/// conversation, so a poll that wakes every few seconds to report "still
+/// running" is the most expensive way to wait there is. One poll therefore
+/// covers the wait itself: it returns when the job exits, fills a whole
+/// `MAX_POLL` chunk, goes `QUIET` after printing something, or hits this cap.
+pub const MAX_WAIT: Duration = Duration::from_secs(600);
+
+/// How long new output must sit unchanged before a poll returns it. Long
+/// enough that a build printing steadily is reported in chunks rather than
+/// line by line; short enough that "server listening on :3000" is not held
+/// back for ten minutes.
+pub const QUIET: Duration = Duration::from_secs(10);
 
 /// Told to the model once per system prompt; the tool descriptions carry the
 /// details, this carries the policy: when to detach, and how to behave
 /// while a job runs.
-pub const AGENT_HINT: &str = "LONG-RUNNING WORK: the powershell tool blocks for at most 120s and then the process is killed. For anything that may run longer — builds, deployments, dev servers, watch tasks, installs — pass background:true to powershell: it returns a job id immediately and the command keeps running. Poll with process_poll (its wait_ms blocks up to 25s per call for new output or exit, so prefer one wait_ms=20000 poll over ten immediate ones), and stop a job with process_kill. Between polls, do other useful work rather than spin.";
+pub const AGENT_HINT: &str = "LONG-RUNNING WORK: the powershell tool blocks for at most 120s and then the process is killed. For anything that may run longer — builds, deployments, dev servers, watch tasks, installs — pass background:true to powershell: it returns a job id immediately and the command keeps running. To wait for it, call process_poll once: it blocks (up to 10 minutes) until the job exits or has printed something new, so never poll in a loop with short waits — every poll costs a full model request. Stop a job with process_kill.";
 
 static JOBS: LazyLock<Mutex<HashMap<String, Arc<Job>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +80,8 @@ pub struct Capture {
     /// Absolute position of `buf[0]`: everything before it was evicted.
     dropped: usize,
     total: usize,
+    /// When the process last printed anything.
+    last_push: Option<Instant>,
 }
 
 /// What one poll/tail call extracted: the text, plus how many bytes it had
@@ -86,12 +96,15 @@ pub struct Taken {
 
 impl Capture {
     pub fn new() -> Self {
-        Capture { buf: Vec::new(), cursor: 0, dropped: 0, total: 0 }
+        Capture { buf: Vec::new(), cursor: 0, dropped: 0, total: 0, last_push: None }
     }
 
     /// Append output, evicting the oldest bytes beyond the capture cap.
     pub fn push(&mut self, data: &[u8]) {
         self.total += data.len();
+        if !data.is_empty() {
+            self.last_push = Some(Instant::now());
+        }
         self.buf.extend_from_slice(data);
         if self.buf.len() > MAX_CAPTURE {
             let excess = self.buf.len() - MAX_CAPTURE;
@@ -106,6 +119,14 @@ impl Capture {
 
     fn has_new(&self) -> bool {
         self.cursor < self.total
+    }
+
+    fn unread(&self) -> usize {
+        self.total.saturating_sub(self.cursor)
+    }
+
+    fn quiet_for(&self) -> Duration {
+        self.last_push.map(|t| t.elapsed()).unwrap_or(Duration::MAX)
     }
 
     /// Everything printed since the cursor (i.e. since the last poll),
@@ -192,6 +213,7 @@ pub enum Status {
 
 pub struct Job {
     pub id: String,
+    owner: String,
     pub command: String,
     pub cwd: PathBuf,
     pub pid: u32,
@@ -336,6 +358,10 @@ pub(crate) fn drain(handles: Vec<std::thread::JoinHandle<()>>, budget: Duration)
 /// forever on a pipe nobody writes. stdout and stderr are merged into one
 /// capture in print order, which is what "show me the progress" wants.
 pub fn start(cwd: &Path, command: &str) -> Result<String, String> {
+    start_for("", cwd, command)
+}
+
+pub fn start_for(owner: &str, cwd: &Path, command: &str) -> Result<String, String> {
     {
         let mut map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
         // Prune to one below the limit so a finished job always makes room.
@@ -366,6 +392,7 @@ pub fn start(cwd: &Path, command: &str) -> Result<String, String> {
     let cap: Arc<Mutex<Capture>> = Arc::new(Mutex::new(Capture::new()));
     let job = Arc::new(Job {
         id: id.clone(),
+        owner: owner.to_string(),
         command: command.to_string(),
         cwd: cwd.to_path_buf(),
         pid,
@@ -414,6 +441,10 @@ pub fn start(cwd: &Path, command: &str) -> Result<String, String> {
 /// on `wait`, because the handle is shared with `kill` — a blocking wait here
 /// would hold the lock the killer needs.
 pub fn start_contained(cwd: &Path, command: &str) -> Result<String, String> {
+    start_contained_for("", cwd, command)
+}
+
+pub fn start_contained_for(owner: &str, cwd: &Path, command: &str) -> Result<String, String> {
     {
         let mut map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
         prune_locked(&mut map, MAX_JOBS - 1, RETAIN_FINISHED);
@@ -443,6 +474,7 @@ pub fn start_contained(cwd: &Path, command: &str) -> Result<String, String> {
     let cap: Arc<Mutex<Capture>> = Arc::new(Mutex::new(Capture::new()));
     let job = Arc::new(Job {
         id: id.clone(),
+        owner: owner.to_string(),
         command: command.to_string(),
         cwd: cwd.to_path_buf(),
         pid,
@@ -504,10 +536,14 @@ pub fn start_contained(cwd: &Path, command: &str) -> Result<String, String> {
 
 /// Poll a job: block up to `wait` for new output or exit, then report
 /// status plus everything printed since the previous poll.
-pub fn poll(id: &str, wait: Duration) -> Result<String, String> {
+pub fn poll(id: &str, wait: Duration, cancelled: &AtomicBool) -> Result<String, String> {
+    poll_for("", id, wait, cancelled)
+}
+
+pub fn poll_for(owner: &str, id: &str, wait: Duration, cancelled: &AtomicBool) -> Result<String, String> {
     let job = {
         let map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
-        map.get(id).cloned().ok_or_else(|| {
+        map.get(id).filter(|j| j.owner == owner).cloned().ok_or_else(|| {
             format!(
                 "no such background job: {id}. Only ids that powershell background:true returned are valid, and finished jobs are forgotten after an hour."
             )
@@ -518,12 +554,13 @@ pub fn poll(id: &str, wait: Duration) -> Result<String, String> {
         {
             let running =
                 matches!(&*job.status.lock().unwrap_or_else(|e| e.into_inner()), Status::Running);
-            let has_new = job.cap.lock().unwrap_or_else(|e| e.into_inner()).has_new();
-            if !running || has_new {
+            let cap = job.cap.lock().unwrap_or_else(|e| e.into_inner());
+            let settled = cap.has_new() && (cap.unread() >= MAX_POLL || cap.quiet_for() >= QUIET);
+            if !running || settled {
                 break;
             }
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || cancelled.load(Ordering::SeqCst) {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -548,19 +585,33 @@ fn stop_process(job: &Job) {
 /// Kill a job's whole process tree and mark it killed, so the next poll says
 /// so rather than presenting taskkill's exit code as the command's own.
 pub fn kill(id: &str) -> Result<String, String> {
+    kill_for("", id)
+}
+
+pub fn kill_for(owner: &str, id: &str) -> Result<String, String> {
     let job = {
         let map = JOBS.lock().map_err(|_| "job registry is poisoned")?;
-        map.get(id).cloned().ok_or_else(|| format!("no such background job: {id}"))?
+        map.get(id).filter(|j| j.owner == owner).cloned().ok_or_else(|| format!("no such background job: {id}"))?
     };
     if job.done() {
         return Ok(format!("[job {id}] already exited; nothing to kill"));
     }
-    job.killed.store(true, Ordering::SeqCst);
+    if job.killed.swap(true, Ordering::SeqCst) {
+        return Ok(format!("[job {id}] kill already requested"));
+    }
     stop_process(&job);
     Ok(format!(
         "[job {id}] kill signalled (process tree terminated, pid {pid}); poll to see its last output",
         pid = job.pid
     ))
+}
+
+pub fn stop_session(owner: &str) {
+    let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner()).values()
+        .filter(|j| j.owner == owner).cloned().collect::<Vec<_>>();
+    for job in jobs {
+        if !job.done() && !job.killed.swap(true, Ordering::SeqCst) { stop_process(&job); }
+    }
 }
 
 /// Kill and forget every job. Called on app exit: a detached deploy outliving
@@ -576,7 +627,7 @@ pub fn shutdown_all() {
         map.drain().map(|(_, j)| j).collect()
     };
     for j in jobs {
-        if !j.done() {
+        if !j.done() && !j.killed.swap(true, Ordering::SeqCst) {
             stop_process(&j);
         }
     }
@@ -622,6 +673,10 @@ fn prune_locked(map: &mut HashMap<String, Arc<Job>>, max: usize, retain: Duratio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn poll(id: &str, wait: Duration) -> Result<String, String> {
+        super::poll(id, wait, &AtomicBool::new(false))
+    }
 
     fn tmp() -> PathBuf {
         std::env::temp_dir()
@@ -726,6 +781,7 @@ mod tests {
     fn done_job(id: &str, finished_ago: Duration) -> Arc<Job> {
         Arc::new(Job {
             id: id.into(),
+            owner: String::new(),
             command: "echo".into(),
             cwd: tmp(),
             pid: 1,
@@ -746,6 +802,7 @@ mod tests {
             "live".into(),
             Arc::new(Job {
                 id: "live".into(),
+                owner: String::new(),
                 command: "echo".into(),
                 cwd: tmp(),
                 pid: 1,

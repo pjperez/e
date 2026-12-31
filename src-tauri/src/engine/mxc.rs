@@ -47,6 +47,12 @@ const DEFAULT_DENY: &[&str] = &[
     ".git-credentials",
     "_netrc",
     ".e/config.json",
+    ".e/config.json.bak",
+    ".e/config.json.tmp",
+    ".e/connections.json",
+    ".e/connections.json.bak",
+    ".e/connections.json.tmp",
+    ".e/actions",
     ".e/install_id",
     ".e/sessions",
 ];
@@ -132,8 +138,14 @@ impl Policy {
 
     fn defaults() -> Policy {
         let home = dirs::home_dir().unwrap_or_default();
+        let mut deny: Vec<_> = DEFAULT_DENY.iter().map(|d| home.join(d)).collect();
+        if let Some(local) = dirs::data_local_dir() {
+            // MXC requires the parent to exist. Fence the entire state root
+            // even before the optional Copilot component has been installed.
+            deny.push(local.join("e"));
+        }
         Policy {
-            deny: DEFAULT_DENY.iter().map(|d| home.join(d)).collect(),
+            deny,
             network: None,
         }
     }
@@ -375,6 +387,9 @@ mod tests {
         let p = Policy::load(Path::new(r"C:\does\not\exist")).expect("defaults");
         assert!(p.deny.contains(&home().join(".ssh")), "{:?}", p.deny);
         assert!(p.deny.contains(&home().join(".e").join("config.json")));
+        if let Some(local) = dirs::data_local_dir() {
+            assert!(read_allowed(&p, &local.join("e").join("copilot").join("state")).is_err());
+        }
         // The deny list must not cover the worktree area wholesale: managed
         // worktrees live under ~/.e/worktrees and ARE the workspace.
         assert!(!p.deny.iter().any(|d| d.ends_with(".e")), "{:?}", p.deny);

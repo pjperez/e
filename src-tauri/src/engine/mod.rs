@@ -4,14 +4,19 @@ pub mod agent;
 pub mod approval;
 pub mod browse;
 pub mod codemode;
+pub mod copilot;
 pub mod credentials;
+pub mod dispatch;
 pub mod identity;
+pub mod integrations;
 pub mod jobs;
 pub mod mcp;
 pub mod mxc;
+pub mod persistence;
 pub mod plugins;
 pub mod provider;
 pub mod pty;
+pub mod route;
 pub mod sessions;
 pub mod skills;
 pub mod tools;
@@ -52,6 +57,8 @@ pub struct ToolCall {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Part {
     Text(String),
+    /// Provider-specific replay state. Never render it or send it to a different route.
+    ResponseItem(serde_json::Value),
     /// A model's thinking/reasoning block (persisted with the message).
     Reasoning(String),
     /// A user-uploaded/pasted image as a data URL: "data:image/png;base64,..."
@@ -102,6 +109,7 @@ pub fn est_tokens(m: &Msg) -> usize {
         .iter()
         .map(|p| match p {
             Part::Text(t) | Part::Reasoning(t) => t.len(),
+            Part::ResponseItem(item) => if item.get("encrypted_content").is_some() { item.to_string().len() } else { 0 },
             Part::ImageData(_) => 4 * 1_000,
             Part::ToolCall(tc) => tc.name.len() + tc.arguments.to_string().len(),
             Part::ToolResult { content, .. } => content.len(),
@@ -257,6 +265,7 @@ impl Msg {
 #[derive(Clone, Debug)]
 pub struct Completion {
     pub text: String,
+    pub response_items: Vec<serde_json::Value>,
     pub tool_calls: Vec<ToolCall>,
     /// (prompt, completion) tokens as reported by the provider.
     pub usage: (u64, u64),
